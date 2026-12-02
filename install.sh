@@ -13,6 +13,8 @@ LOG=/var/log/ivrs-install.log
 BASE=https://downloads.asterisk.org/pub/telephony/asterisk/old-releases
 AST=/usr/sbin/asterisk
 CREDS=/root/ivrs-mysql.cnf
+ROOT_CREDS=/root/ivrs-mysql-root.cnf
+ROOT_SECRET=/root/ivrs-root-password
 APT=(apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=120)
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 step() { printf '\n[%s] %s\n' "$(date -Is)" "$*"; }
@@ -92,6 +94,35 @@ systemctl enable --now apache2 mysql redis-server
 systemctl restart apache2
 
 step 'Setting persistent Asia/Manila timezone'
+legacy_root=0
+if [[ ${IVRS_LEGACY_ROOT:-0} == 1 || -e $ROOT_SECRET || -e $ROOT_CREDS ]]; then
+    legacy_root=1
+    if [[ ! -e $ROOT_CREDS ]]; then
+        if [[ -e $ROOT_SECRET ]]; then
+            [[ -f $ROOT_SECRET && ! -L $ROOT_SECRET ]] || die 'Root secret must be a regular file.'
+            [[ $(stat -c %u "$ROOT_SECRET") == 0 && $(stat -c %a "$ROOT_SECRET") =~ ^(400|600)$ ]] || die 'Root secret must be owned by root with mode 400 or 600.'
+            root_password=$(<"$ROOT_SECRET")
+        else
+            root_password="Aa1!$(openssl rand -hex 24)"
+        fi
+        # Restrict the input alphabet to avoid SQL and option-file escaping issues.
+        [[ $root_password =~ ^[A-Za-z0-9@!_+.,:%=-]{8,128}$ ]] || die 'Use 8-128 ASCII letters, digits or @!_+.,:%=- in the root password.'
+        (umask 077; set -o noclobber; printf '[client]\nuser=root\npassword="%s"\nprotocol=socket\n' "$root_password" > "$ROOT_CREDS")
+        unset root_password
+    fi
+    [[ -f $ROOT_CREDS && ! -L $ROOT_CREDS ]] || die 'Root credentials must be a regular file.'
+    [[ $(stat -c %u "$ROOT_CREDS") == 0 && $(stat -c %a "$ROOT_CREDS") =~ ^(400|600)$ ]] || die 'Root credentials must be owned by root with mode 400 or 600.'
+    root_password=$(sed -n 's/^password="\([^"]*\)"$/\1/p' "$ROOT_CREDS")
+    [[ $root_password =~ ^[A-Za-z0-9@!_+.,:%=-]{8,128}$ ]] || die 'Invalid saved root credential format.'
+    if [[ -e $ROOT_SECRET ]]; then
+        [[ -f $ROOT_SECRET && ! -L $ROOT_SECRET && $(stat -c %u "$ROOT_SECRET") == 0 && $(stat -c %a "$ROOT_SECRET") =~ ^(400|600)$ ]] || die 'Unsafe root password file.'
+        [[ $(<"$ROOT_SECRET") == "$root_password" ]] || die 'Root password file differs from saved credentials; automatic rotation is not supported.'
+    fi
+    cat > /etc/mysql/mysql.conf.d/99-ivrs-native-password.cnf <<'EOF'
+[mysqld]
+mysql_native_password=ON
+EOF
+fi
 timedatectl set-timezone Asia/Manila
 install -d /etc/mysql/mysql.conf.d
 cat > /etc/mysql/mysql.conf.d/99-ivrs-timezone.cnf <<'EOF'
@@ -99,13 +130,40 @@ cat > /etc/mysql/mysql.conf.d/99-ivrs-timezone.cnf <<'EOF'
 default-time-zone = '+08:00'
 EOF
 systemctl restart mysql
-mysql --protocol=socket -uroot -e 'SELECT @@global.time_zone, @@session.time_zone, NOW(), UTC_TIMESTAMP();'
+MYSQL_ROOT=(mysql --no-defaults --protocol=socket -uroot)
+if ! "${MYSQL_ROOT[@]}" -Nse 'SELECT 1;' >/dev/null 2>&1; then
+    [[ $legacy_root == 1 ]] || die 'Cannot authenticate MySQL root via socket.'
+    MYSQL_ROOT=(mysql --defaults-file="$ROOT_CREDS" --protocol=socket -uroot)
+    "${MYSQL_ROOT[@]}" -Nse 'SELECT 1;' >/dev/null 2>&1 || die 'Cannot authenticate with saved root credentials.'
+fi
+mysql_root() { "${MYSQL_ROOT[@]}" "$@"; }
+mysql_root <<'SQL'
+SET GLOBAL time_zone = '+08:00';
+SET time_zone = '+08:00';
+SELECT @@global.time_zone, @@session.time_zone, NOW(), UTC_TIMESTAMP();
+SQL
+if [[ $legacy_root == 1 ]]; then
+    step 'Configuring requested legacy MySQL root authentication'
+    # Keep the cleartext password out of the command line and installer log.
+    if ! mysql_root >/dev/null 2>&1 <<SQL
+ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '$root_password';
+GRANT ALL PRIVILEGES ON *.* TO 'root'@'localhost' WITH GRANT OPTION;
+FLUSH PRIVILEGES;
+SQL
+    then
+        die 'MySQL root configuration failed. Check the server error log and password policy; saved root credentials were retained.'
+    fi
+    unset root_password
+    MYSQL_ROOT=(mysql --defaults-file="$ROOT_CREDS" --protocol=socket -uroot)
+    [[ $(mysql_root -Nse "SELECT plugin FROM mysql.user WHERE User='root' AND Host='localhost';") == mysql_native_password ]] || die 'Root authentication plugin verification failed.'
+    step "MySQL root password login verified; credentials: $ROOT_CREDS"
+fi
 
 step 'Preparing local IVRS database credentials'
-# Preserve the distro root authentication; never publish or reset a root password.
+# The application account remains separate from root, including in legacy mode.
 # Write credentials before creating the account, so a failed run can be resumed.
 if [[ ! -f $CREDS ]]; then
-    existing=$(mysql --protocol=socket -uroot -Nse "SELECT COUNT(*) FROM mysql.user WHERE User='ivrs_app' AND Host='localhost';")
+    existing=$(mysql_root -Nse "SELECT COUNT(*) FROM mysql.user WHERE User='ivrs_app' AND Host='localhost';")
     [[ $existing == 0 ]] || die 'ivrs_app already exists; refusing to reset its password.'
     password="Aa1!$(openssl rand -hex 24)"
     (umask 077; set -o noclobber; printf '[client]\nuser=ivrs_app\npassword="%s"\nhost=localhost\nprotocol=socket\ndatabase=ivrs\n' "$password" > "$CREDS")
@@ -114,7 +172,7 @@ fi
 chmod 0600 "$CREDS"
 password=$(sed -n 's/^password="\([^"]*\)"$/\1/p' "$CREDS")
 [[ $password =~ ^Aa1![a-f0-9]{48}$ ]] || die 'Unexpected IVRS credential file format.'
-mysql --protocol=socket -uroot <<SQL
+mysql_root <<SQL
 CREATE DATABASE IF NOT EXISTS ivrs CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 CREATE USER IF NOT EXISTS 'ivrs_app'@'localhost' IDENTIFIED WITH caching_sha2_password BY '$password';
 GRANT ALL PRIVILEGES ON ivrs.* TO 'ivrs_app'@'localhost';
@@ -296,7 +354,7 @@ for service in apache2 mysql redis-server asterisk; do
 done
 [[ $(redis-cli ping) == PONG ]] || die 'Redis health check failed.'
 php -r 'foreach (["mysqli","pdo_mysql","mbstring","redis"] as $m) { if (!extension_loaded($m)) { fwrite(STDERR, "$m missing\n"); exit(1); } }'
-[[ $(mysql --protocol=socket -uroot -Nse 'SELECT @@global.time_zone;') == +08:00 ]] || die 'MySQL timezone check failed.'
+[[ $(mysql_root -Nse 'SELECT @@global.time_zone;') == +08:00 ]] || die 'MySQL timezone check failed.'
 apache2ctl configtest
 node -v
 npm -v
