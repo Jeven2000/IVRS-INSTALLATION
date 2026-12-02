@@ -291,6 +291,30 @@ sudo asterisk -rx "core show version"
 
 Expected results: all six services active and enabled, Apache configuration syntax OK, Redis PONG, and the pinned Asterisk version. PHP should include mysqli, pdo_mysql, mbstring and redis.
 
+## Recovery from MySQL configuration permission errors
+
+Earlier installer revisions could create the MySQL configuration files with permissions 0640 and ownership root:root, preventing the mysql service from reading them. MySQL could start while ignoring these settings, leaving the legacy authentication plugin unavailable.
+
+The current installer automatically repairs the two installer-managed configuration files before package installation and checks readability as the mysql service user before restarting MySQL. Service configuration is root-owned and mode 0644; credential files remain root-only and mode 0600.
+
+To resume a failed installation from a cloned repository:
+
+```bash
+git pull origin main
+sudo bash install.sh
+```
+
+For a standalone repair:
+
+```bash
+sudo chown root:root /etc/mysql/mysql.conf.d/99-ivrs-{native-password,timezone}.cnf
+sudo chmod 644 /etc/mysql/mysql.conf.d/99-ivrs-{native-password,timezone}.cnf
+sudo systemctl restart mysql
+sudo journalctl -u mysql -n 30 --no-pager
+```
+
+Do not apply these public configuration permissions to files containing database passwords. If permission errors persist, inspect parent-directory traversal permissions and MySQL/AppArmor logs rather than disabling security protections.
+
 ## Logs and troubleshooting
 
 ```bash
