@@ -2,7 +2,9 @@
 # ProjectMata IVRS dependency installer (Ubuntu 26.04 LTS, amd64).
 # Run with sudo bash install.sh on a dedicated server.
 set -Eeuo pipefail
-umask 027
+# System configuration and installed binaries must be readable by service users.
+# Credential files and private state use explicit restrictive permissions below.
+umask 022
 export LC_ALL=C
 export DEBIAN_FRONTEND=noninteractive DEBIAN_PRIORITY=critical NEEDRESTART_MODE=a
 export UCF_FORCE_CONFFOLD=1
@@ -27,7 +29,7 @@ source /etc/os-release
 install -d -m 0700 "$STATE"
 exec 9>"$STATE/install.lock"
 flock -n 9 || die 'Another installation is running.'
-touch "$LOG"
+if [[ ! -e $LOG ]]; then (umask 077; touch "$LOG"); fi
 chmod 0600 "$LOG"
 exec > >(tee -a "$LOG") 2>&1
 trap 'rc=$?; printf "Installation failed (exit %s, line %s). See %s\n" "$rc" "$LINENO" "$LOG" >&2; exit "$rc"' ERR
@@ -67,6 +69,21 @@ cnf_password=${cnf_password//\"/\\\"}
 printf '[client]\nuser=%s\npassword="%s"\nprotocol=socket\n' "$admin_user" "$cnf_password" > "$ADMIN_PENDING"
 unset cnf_password
 trap '[[ -z $WORK ]] || rm -rf -- "$WORK"; [[ -z $ADMIN_PENDING ]] || rm -f -- "$ADMIN_PENDING"' EXIT
+
+# Repair only installer-managed MySQL configuration files from previous failed runs,
+# before apt can restart MySQL during a package operation.
+repair_mysql_config_permissions() {
+    local file
+    [[ -d /etc/mysql/mysql.conf.d ]] || return 0
+    for file in /etc/mysql/mysql.conf.d/99-ivrs-native-password.cnf /etc/mysql/mysql.conf.d/99-ivrs-timezone.cnf; do
+        if [[ -e $file || -L $file ]]; then
+            [[ -f $file && ! -L $file ]] || die "Unexpected MySQL configuration file type: $file"
+            chown root:root "$file"
+            chmod 0644 "$file"
+        fi
+    done
+}
+repair_mysql_config_permissions
 
 step 'Installing Ubuntu package prerequisites'
 "${APT[@]}" -o APT::Update::Error-Mode=any update
@@ -125,11 +142,18 @@ Include /etc/phpmyadmin/apache.conf
     Require local
 </Location>
 EOF
+# Public service configuration is not a credential file.
+chown root:root /etc/apache2/conf-available/ivrs-phpmyadmin.conf
+chmod 0644 /etc/apache2/conf-available/ivrs-phpmyadmin.conf
 a2enconf ivrs-phpmyadmin
 # A local default ServerName suppresses AH00558 without changing virtual hosts.
 if ! grep -RqsE '^[[:space:]]*ServerName[[:space:]]+' /etc/apache2/apache2.conf /etc/apache2/conf-enabled; then
     printf 'ServerName localhost\n' > /etc/apache2/conf-available/ivrs-servername.conf
     a2enconf ivrs-servername
+fi
+if [[ -f /etc/apache2/conf-available/ivrs-servername.conf ]]; then
+    chown root:root /etc/apache2/conf-available/ivrs-servername.conf
+    chmod 0644 /etc/apache2/conf-available/ivrs-servername.conf
 fi
 apache2ctl configtest
 systemctl enable --now apache2 mysql redis-server
@@ -138,16 +162,20 @@ systemctl restart apache2
 step 'Setting persistent Asia/Manila timezone'
 timedatectl set-timezone Asia/Manila
 # Legacy root authentication is required for ProjectMata compatibility.
-install -d /etc/mysql/mysql.conf.d
+install -d -o root -g root -m 0755 /etc/mysql/mysql.conf.d
 cat > /etc/mysql/mysql.conf.d/99-ivrs-native-password.cnf <<'EOF'
 [mysqld]
 mysql_native_password=ON
 EOF
-install -d /etc/mysql/mysql.conf.d
 cat > /etc/mysql/mysql.conf.d/99-ivrs-timezone.cnf <<'EOF'
 [mysqld]
 default-time-zone = '+08:00'
 EOF
+repair_mysql_config_permissions
+# Detect unreadable settings before restarting the daemon.
+for file in /etc/mysql/mysql.conf.d/99-ivrs-native-password.cnf /etc/mysql/mysql.conf.d/99-ivrs-timezone.cnf; do
+    runuser -u mysql -- test -r "$file" || die "MySQL service user cannot read $file"
+done
 systemctl restart mysql
 MYSQL_ROOT=(mysql --no-defaults --protocol=socket -uroot)
 if ! "${MYSQL_ROOT[@]}" -Nse 'SELECT 1;' >/dev/null 2>&1; then
@@ -392,6 +420,8 @@ UMask=0027
 WantedBy=multi-user.target
 EOF
 fi
+chown root:root /etc/systemd/system/asterisk.service
+chmod 0644 /etc/systemd/system/asterisk.service
 systemctl daemon-reload
 systemctl enable --now asterisk
 if [[ $rebuild == 1 ]]; then systemctl restart asterisk; fi
