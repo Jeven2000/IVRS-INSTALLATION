@@ -92,7 +92,7 @@ add-apt-repository -y -n universe
 "${APT[@]}" -o APT::Update::Error-Mode=any update
 # Explicit dependency list avoids obsolete packages and interactive install_prereq prompts.
 "${APT[@]}" install -y \
-    apache2 mysql-server php libapache2-mod-php php-cli php-mysql \
+    openssh-server openssh-client apache2 mysql-server php libapache2-mod-php php-cli php-mysql \
     php-mbstring php-xml php-curl php-zip php-gd php-intl php-bcmath php-redis \
     redis-server redis-tools ffmpeg lame sox libsox-fmt-all flac opus-tools vorbis-tools mpg123 nodejs npm tzdata \
     composer jq rsync zip cron logrotate iproute2 dnsutils net-tools openssl \
@@ -109,6 +109,22 @@ add-apt-repository -y -n universe
 if apt-cache show libwebm-dev 2>/dev/null | grep -q "^Package: libwebm-dev$"; then
     "${APT[@]}" install -y libwebm-dev
 fi
+
+step 'Configuring OpenSSH Server'
+install -d -o root -g root -m 0755 /run/sshd
+ssh-keygen -A
+/usr/sbin/sshd -t
+# Ubuntu normally uses socket activation. Preserve an already-running SSH service.
+if systemctl is-active --quiet ssh.service; then
+    if ! systemctl is-enabled --quiet ssh.service && ! systemctl is-enabled --quiet ssh.socket; then
+        systemctl enable ssh.service
+    fi
+elif systemctl cat ssh.socket >/dev/null 2>&1; then
+    systemctl enable --now ssh.socket
+else
+    systemctl enable --now ssh.service
+fi
+# Do not change PermitRootLogin, password authentication, authorized_keys or firewall rules.
 
 step 'Installing Docker Engine, Compose V2 and Buildx'
 # Use Ubuntu archive packages; do not automatically remove an existing Docker CE installation.
@@ -496,6 +512,10 @@ for service in apache2 mysql redis-server asterisk docker containerd; do
     systemctl is-active --quiet "$service" || die "$service is not active."
     systemctl is-enabled --quiet "$service" || die "$service is not enabled."
 done
+if ! systemctl is-active --quiet ssh.socket && ! systemctl is-active --quiet ssh.service; then
+    die 'OpenSSH is not active (neither ssh.socket nor ssh.service).'
+fi
+/usr/sbin/sshd -t
 [[ $(redis-cli ping) == PONG ]] || die 'Redis health check failed.'
 php -r 'foreach (["mysqli","pdo_mysql","mbstring","redis"] as $m) { if (!extension_loaded($m)) { fwrite(STDERR, "$m missing\n"); exit(1); } }'
 [[ $(mysql_root -Nse 'SELECT @@global.time_zone;') == +08:00 ]] || die 'MySQL timezone check failed.'
