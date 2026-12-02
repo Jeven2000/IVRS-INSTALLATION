@@ -52,6 +52,7 @@ Use a fresh server or a snapshot-backed test VM. The installer is not an in-plac
 
 | Component | Installation / configuration |
 | --- | --- |
+| OpenSSH Server / Client | Installed and enabled using Ubuntu's SSH socket or service; existing login policy preserved |
 | Apache HTTP Server | Ubuntu packages, enabled at boot |
 | MySQL | Ubuntu MySQL 8.4 series; administrator-only setup and Asia/Manila timezone |
 | PHP | Ubuntu default PHP (8.5 on 26.04), Apache module, CLI and common extensions |
@@ -76,7 +77,7 @@ The installer first collects MySQL administrator credentials before installing p
 
 1. Check Ubuntu version, architecture, memory, storage, systemd and installation lock.
 2. Enable the Ubuntu Universe repository and install build and application dependencies.
-3. Install Apache, MySQL, PHP, phpMyAdmin, Redis, Docker, Compose, Buildx, FFmpeg, SoX, LAME, audio tools, Node.js and npm.
+3. Install OpenSSH Server and Client, Apache, MySQL, PHP, phpMyAdmin, Redis, Docker, Compose, Buildx, FFmpeg, SoX, LAME, audio tools, Node.js and npm.
 4. Configure the server timezone and persistent MySQL offset of +08:00.
 5. Configure only the chosen MySQL administrator; no application database or user is created.
 6. Download Asterisk 20.19.0 and its published SHA-256 checksum from the official archive.
@@ -197,6 +198,17 @@ The installed version should report Asterisk 20.19.0.
 The separate SIP ports prevent binding conflicts. Configure your actual SIP endpoints, provider trunks, TLS certificates, NAT, firewall rules, dialplan and WebRTC transports before accepting live calls. The installer does not open SIP/RTP ports on the firewall or enable external calling.
 
 The vendor Opus binary is required for this amd64 build; if it cannot be downloaded or loaded, the installer fails instead of reporting a successful installation. VP8 is a native passthrough media capability, not a module named codec_vp8. WebRTC media support does not by itself configure a WebRTC endpoint.
+
+## SSH access
+
+The installer installs OpenSSH Server and Client, validates the SSH daemon configuration and enables the Ubuntu SSH socket or service at boot. It does not enable direct root login, change password authentication, alter authorized keys or modify firewall rules.
+
+```bash
+sudo systemctl status ssh.socket ssh.service --no-pager
+ip -br address
+```
+
+Connect using an authorized operating-system account: `ssh your-user@server-ip`. This is separate from the MySQL administrator entered at installation.
 
 ## Docker Engine
 
@@ -335,6 +347,10 @@ sudo journalctl -u apache2 -n 100 --no-pager
 | phpMyAdmin returns 403 | Access via the local SSH tunnel, not the server's public address |
 | SIP registration fails remotely | Default transports are loopback-only; review authorized network, SIP and firewall configuration |
 | Asterisk CLI cannot connect | Check service status and runtime directory permissions |
+
+## Clean-install testing
+
+For an exact fresh-install test, restore a VM snapshot taken immediately after installing Ubuntu 26.04.1, or reinstall Ubuntu from its installation image. Package removal cannot guarantee an identical OS baseline because prior installation can change package versions, dependency state, configuration and service data. On a disposable test machine, package purging and removal of installer-managed state can approximate a clean installation. Never remove database or container storage on a production machine. Use a local console before removing OpenSSH, and retain a way to download the latest installer.
 
 ## Rerunning the installer
 
