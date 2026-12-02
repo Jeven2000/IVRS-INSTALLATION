@@ -1,6 +1,6 @@
 # ProjectMata IVRS Installation
 
-Unattended installation of the server-side dependencies for ProjectMata IVRS on **Ubuntu Server 26.04.1 LTS (amd64)**, with Asterisk pinned to **20.19.0**.
+Automated installation of the server-side dependencies for ProjectMata IVRS on **Ubuntu Server 26.04.1 LTS (amd64)**, with Asterisk pinned to **20.19.0**.
 
 ![Ubuntu](https://img.shields.io/badge/Ubuntu-26.04%20LTS-E95420?logo=ubuntu&logoColor=white)
 ![Asterisk](https://img.shields.io/badge/Asterisk-20.19.0-F28C28)
@@ -9,7 +9,7 @@ Unattended installation of the server-side dependencies for ProjectMata IVRS on 
 
 ## Overview
 
-This repository prepares the web, database, media, caching and telephony services required by an IVRS application. It is intended for a clean, dedicated Ubuntu Server installation. The installer runs without configuration dialogs or manual Asterisk Menuselect interaction, validates the source archive, configures services to start automatically, and checks their health before reporting success.
+This repository prepares the web, database, media, caching and telephony services required by an IVRS application. It is intended for a clean, dedicated Ubuntu Server installation. After one initial MySQL credential prompt, the installer runs without further configuration dialogs or manual Asterisk Menuselect interaction, validates the source archive, configures services to start automatically, and checks their health before reporting success.
 
 It does not deploy the ProjectMata IVRS application itself, configure customer SIP credentials or create a live IVR flow.
 
@@ -23,7 +23,7 @@ curl -fsSL https://raw.githubusercontent.com/Jeven2000/IVRS-INSTALLATION/main/in
 sudo bash install.sh
 ```
 
-For a fully unattended deployment, execute the same command from a root provisioning session (e.g. cloud-init or SSH automation with pre-authorized sudo). Interactive sudo authentication, if configured, is outside the installer. Inspect the downloaded script before executing it with root privileges. For reproducible deployments, replace the branch name in the raw GitHub URL with a reviewed commit SHA.
+The installer prompts for your MySQL administrator username and hidden password at startup, then continues automatically. Run from an interactive terminal; sudo may also request your operating-system password. Inspect the downloaded script before executing it with root privileges. For reproducible deployments, replace the branch name in the raw GitHub URL with a reviewed commit SHA.
 
 ### Alternative: Git clone
 
@@ -57,7 +57,12 @@ Use a fresh server or a snapshot-backed test VM. The installer is not an in-plac
 | PHP | Ubuntu default PHP (8.5 on 26.04), Apache module, CLI and common extensions |
 | phpMyAdmin | Noninteractive package installation; local-only web access |
 | Redis | Redis server, CLI and PHP Redis extension |
-| FFmpeg / LAME | Audio and media utilities |
+| FFmpeg / FFprobe / LAME | Audio encoding, decoding, analysis and resampling |
+| SoX / libsox-fmt-all | Audio formats, processing and sample-rate conversion |
+| FLAC / Opus / Vorbis / MPG123 | Audio encoding and decoding tools |
+| Docker Engine / Compose V2 / Buildx | Ubuntu packages docker.io, docker-compose-v2, docker-buildx; enabled at boot |
+| Composer / jq / rsync / ZIP | PHP dependency management and operational tools |
+| Audio development libraries | libsoxr, libsamplerate, libswresample, libopus, libspeex, libsndfile |
 | Node.js / npm | Ubuntu repository versions |
 | Asterisk | Exactly 20.19.0, compiled from the official upstream release |
 | Telephony modules | PJSIP, legacy chan_sip, RTP, SRTP, MP3 and vendor Opus codec |
@@ -67,63 +72,58 @@ The operating-system package versions follow the configured Ubuntu repositories.
 
 ## Installation workflow
 
+The installer first collects MySQL administrator credentials before installing packages.
+
 1. Check Ubuntu version, architecture, memory, storage, systemd and installation lock.
 2. Enable the Ubuntu Universe repository and install build and application dependencies.
-3. Install Apache, MySQL, PHP, phpMyAdmin, Redis, FFmpeg, LAME, Node.js and npm.
+3. Install Apache, MySQL, PHP, phpMyAdmin, Redis, Docker, Compose, Buildx, FFmpeg, SoX, LAME, audio tools, Node.js and npm.
 4. Configure the server timezone and persistent MySQL offset of +08:00.
-5. Create a local IVRS database and a randomly generated, database-scoped application account.
+5. Configure the chosen MySQL administrator and a separate randomly generated database-scoped application account.
 6. Download Asterisk 20.19.0 and its published SHA-256 checksum from the official archive.
 7. Build Asterisk with bundled PJSIP and noninteractive Menuselect options.
 8. Configure the Asterisk system user, writable runtime directories and native systemd unit.
-9. Start the services, check the exact Asterisk version and required modules, and verify Redis, PHP, MySQL and Apache.
+9. Install the IVRS audio conversion utility and test 8 kHz WAV and 16 kHz signed-linear conversion.
+10. Start the services and verify Asterisk, Redis, PHP, MySQL, Apache, Docker and containerd.
 
 A successful run ends with an installation summary. Failures exit nonzero and report the log path.
 
-## MySQL access
+## MySQL administrator credentials
 
-By default, the installer leaves Ubuntu's MySQL root authentication unchanged; on a fresh server, administrative access is through the local Unix socket:
+The installer asks for your preferred local MySQL administrator **once at startup**:
 
-```bash
-sudo mysql
+```text
+MySQL administrator username [root]:
+MySQL administrator password (hidden, minimum 12 characters):
 ```
 
-The default application database is **ivrs** and its local account is **ivrs_app**. A unique password is generated on the server and stored in a root-only MySQL client configuration:
+Press Enter for the default username root, or enter your own administrator username. Enter a unique password of 12–128 ASCII letters, digits or the supported punctuation @!_+.,:%=-. The password is not echoed, published in the repository or passed on a process command line. After this initial input, installation proceeds automatically without further configuration dialogs. An interactive terminal is required; unattended cloud-init deployments need a different credential provisioning workflow.
+
+- If root is selected, the installer enables mysql_native_password on MySQL 8.4, changes root@localhost to password authentication, grants global administrative privileges with grant option, flushes privileges and verifies login.
+- If a different username is selected, the installer creates that local administrator with the same privileges and legacy plugin. Existing root authentication is preserved; an existing custom account must authenticate with the supplied password and already use the native plugin.
+- Both global and session timezones are set to +08:00 and the server default persists across restarts.
+- The deprecated mysql_native_password plugin is retained for ProjectMata compatibility. Prefer modern authentication and database-scoped accounts for new applications.
+
+Log in with the username entered during installation:
+
+```bash
+mysql -u root -p
+# For another username, substitute that username for root.
+sudo mysql --defaults-file=/root/ivrs-mysql-admin.cnf
+```
+
+The chosen administrator credential file is root-owned and mode 0600. On reruns, existing saved credentials may be used to authenticate before applying the chosen root password. Keep the credential files private. Do not store them in an application web root or Git.
+
+The separate **ivrs_app** account has privileges only on the **ivrs** database. Its generated credentials remain in /root/ivrs-mysql.cnf:
 
 ```bash
 sudo mysql --defaults-extra-file=/root/ivrs-mysql.cnf
 ```
 
-Use `sudo cat /root/ivrs-mysql.cnf` in a private terminal to retrieve the application credentials for your deployment. Do not copy that file to a public repository, web root or shared log. The credentials are not reset on reruns. This account has privileges only on the IVRS database, not the entire MySQL server.
-
-Ubuntu 26.04 ships MySQL 8.4, where the older mysql_native_password plugin is disabled by default. Standard mode preserves socket authentication and uses caching_sha2_password for the application account.
-
-### Optional legacy root authentication (ProjectMata compatibility)
-
-If your IVRS deployment specifically requires password-based MySQL root login using mysql_native_password, download the installer as above and run:
+Verify timezone and authentication:
 
 ```bash
-sudo env IVRS_LEGACY_ROOT=1 bash install.sh
-```
-
-This mode enables mysql_native_password in a persistent MySQL configuration file, sets global and session timezones to +08:00, changes root@localhost to native password authentication, grants all privileges with grant option, flushes privileges and verifies the resulting login. A unique password is generated automatically unless a password has been provisioned privately.
-
-To use a predetermined password, provision a root-owned file at /root/ivrs-root-password (mode 0600 or 0400) containing only the password before executing the installer. The file itself also activates legacy mode. Use 8–128 ASCII letters, digits or the supported punctuation characters @!_+.,:%=-. Do not commit the secret file or put a real password into the public command or repository.
-
-The root-only client configuration is saved at /root/ivrs-mysql-root.cnf. After installation, use:
-
-```bash
-sudo mysql -u root -p
-# Or use the saved local credentials:
-sudo mysql --defaults-file=/root/ivrs-mysql-root.cnf
-```
-
-The installer recognizes the saved root credentials on reruns. It does not automatically rotate them if the supplied secret changes. The separate ivrs_app account remains available. Legacy root mode is intended only for authorized compatibility deployments on a dedicated server; mysql_native_password is deprecated and should not be used for new applications. Use a unique strong password and restrict MySQL access to trusted local clients.
-
-To check the configured timezone:
-
-```bash
-sudo mysql -e "SELECT @@global.time_zone, @@session.time_zone, NOW(), UTC_TIMESTAMP();"
-# For legacy root mode, use sudo mysql --defaults-file=/root/ivrs-mysql-root.cnf -e with the same query.
+sudo mysql --defaults-file=/root/ivrs-mysql-admin.cnf -e "SELECT @@global.time_zone, @@session.time_zone, NOW(), UTC_TIMESTAMP();"
+sudo mysql --defaults-file=/root/ivrs-mysql-admin.cnf -e "SELECT user,host,plugin FROM mysql.user WHERE host='localhost';"
 timedatectl
 ```
 
@@ -199,11 +199,86 @@ The separate SIP ports prevent binding conflicts. Configure your actual SIP endp
 
 The vendor Opus binary is required for this amd64 build; if it cannot be downloaded or loaded, the installer fails instead of reporting a successful installation. VP8 is a native passthrough media capability, not a module named codec_vp8. WebRTC media support does not by itself configure a WebRTC endpoint.
 
+## Docker Engine
+
+Docker Engine, Compose V2, Buildx and containerd are installed from Ubuntu's package archive. If an existing Docker CE installation is detected, it is preserved and its plugins are checked instead.
+
+```bash
+sudo docker version
+sudo docker compose version
+sudo docker buildx version
+sudo systemctl status docker containerd --no-pager
+sudo docker run --rm hello-world
+```
+
+The last command pulls a public test image and requires network access to Docker Hub. The installer itself checks the daemon and plugins without pulling a container. Docker group membership is not automatically granted because it confers root-equivalent access. Publish container ports only when needed; Docker networking can bypass some UFW rules.
+
+## IVRS audio conversion and sample rates
+
+The installer provides a command-line helper available system-wide:
+
+```bash
+ivrs-audio-convert input.mp3 welcome.wav
+ivrs-audio-convert input.mp3 welcome.wav16
+ivrs-audio-convert input.mp3 welcome.sln16
+ivrs-audio-convert input.mp3 welcome.ulaw
+ivrs-audio-convert input.mp3 welcome.alaw
+```
+
+The output extension determines the sample rate and format. Output is mono. Existing files are not overwritten. Input may be any audio file FFmpeg can decode; raw headerless input requires explicit format information and should be converted directly with FFmpeg or SoX.
+
+| Output extension | Sample rate (Hz) | Encoding |
+| --- | ---: | --- |
+| .wav | 8000 | 16-bit signed PCM, WAV |
+| .wav16 | 16000 | 16-bit signed PCM, WAV |
+| .sln | 8000 | 16-bit signed PCM, raw |
+| .sln12 | 12000 | 16-bit signed PCM, raw |
+| .sln16 | 16000 | 16-bit signed PCM, raw |
+| .sln24 | 24000 | 16-bit signed PCM, raw |
+| .sln32 | 32000 | 16-bit signed PCM, raw |
+| .sln44 | 44100 | 16-bit signed PCM, raw |
+| .sln48 | 48000 | 16-bit signed PCM, raw |
+| .sln96 | 96000 | 16-bit signed PCM, raw |
+| .sln192 | 192000 | 16-bit signed PCM, raw |
+| .ulaw | 8000 | G.711 mu-law |
+| .alaw | 8000 | G.711 A-law |
+| .gsm | 8000 | GSM full-rate |
+| .mp3 | 44100 | MP3 |
+| .ogg | 48000 | Ogg Vorbis |
+| .flac | 48000 | FLAC |
+
+For standard telephone IVR prompts, use 8 kHz mono 16-bit WAV or a format matching your SIP trunk. Higher sample rates do not improve narrowband PSTN calls. For wideband prompts use .wav16 or .sln16 if the endpoint supports wideband media. MP3, Ogg and FLAC support as conversion outputs does not imply native Asterisk playback of every container.
+
+### Manual conversion and inspection
+
+```bash
+# 8000 Hz / 16-bit mono WAV
+ffmpeg -i input.mp3 -ar 8000 -ac 1 -c:a pcm_s16le welcome.wav
+
+# 16000 Hz signed-linear raw audio
+ffmpeg -i input.mp3 -ar 16000 -ac 1 -c:a pcm_s16le -f s16le welcome.sln16
+
+# SoX high-quality resampling
+sox input.wav -b 16 -c 1 welcome.wav rate -v 8000
+
+# Inspect actual audio sample rate, channels and codec
+ffprobe -v error -select_streams a:0 -show_entries stream=codec_name,sample_rate,channels,bits_per_sample welcome.wav
+
+# Convert recording to MP3 for web playback (retains input channel layout)
+ffmpeg -i recording.wav -c:a libmp3lame -q:a 3 recording.mp3
+
+# Verify Asterisk file formats and codec translation
+sudo asterisk -rx "core show file formats"
+sudo asterisk -rx "core show translation"
+```
+
+For playback, copy validated prompts to the appropriate language/custom sounds directory under /var/lib/asterisk/sounds with permissions readable by the Asterisk service user. Dialplan playback typically references the filename without its extension. Use FFmpeg or SoX to normalize audio only when needed; the helper does not apply loudness normalization by default.
+
 ## Verify services
 
 ```bash
-sudo systemctl status apache2 mysql redis-server asterisk --no-pager
-sudo systemctl is-enabled apache2 mysql redis-server asterisk
+sudo systemctl status apache2 mysql redis-server asterisk docker containerd --no-pager
+sudo systemctl is-enabled apache2 mysql redis-server asterisk docker containerd
 sudo apache2ctl configtest
 redis-cli ping
 php -v
@@ -215,7 +290,7 @@ lame --version
 sudo asterisk -rx "core show version"
 ```
 
-Expected results: all four services active and enabled, Apache configuration syntax OK, Redis PONG, and the pinned Asterisk version. PHP should include mysqli, pdo_mysql, mbstring and redis.
+Expected results: all six services active and enabled, Apache configuration syntax OK, Redis PONG, and the pinned Asterisk version. PHP should include mysqli, pdo_mysql, mbstring and redis.
 
 ## Logs and troubleshooting
 
@@ -240,7 +315,7 @@ sudo journalctl -u apache2 -n 100 --no-pager
 
 ## Rerunning the installer
 
-Run `sudo bash install.sh` again after resolving a failure. The installer serializes its own runs, preserves existing Asterisk configuration files and generated application credentials, and skips rebuilding a successfully installed pinned version. It does not automatically replace independently installed Asterisk instances or different versions. Package installation and service configuration may still restart Apache or MySQL; schedule reruns in a maintenance window.
+Run `sudo bash install.sh` again after resolving a failure. The installer serializes its own runs, preserves existing Asterisk configuration files and generated application credentials. You are prompted for the desired administrator on each invocation. The installer skips rebuilding the pinned version when the required modules are already installed. It does not automatically replace independently installed Asterisk instances or different versions. Package installation and service configuration may still restart Apache or MySQL; schedule reruns in a maintenance window.
 
 The installer maintains state under `/var/lib/ivrs-installer/`. Do not remove that directory to force installation over an existing PBX.
 
@@ -255,6 +330,7 @@ The installer maintains state under `/var/lib/ivrs-installer/`. Do not remove th
 
 ## References
 
+- [Docker Engine documentation](https://docs.docker.com/engine/install/ubuntu/)
 - [Ubuntu 26.04 package archive](https://packages.ubuntu.com/resolute/)
 - [Asterisk 20.19.0 release](https://github.com/asterisk/asterisk/releases/tag/20.19.0)
 - [Asterisk source installation documentation](https://docs.asterisk.org/Getting-Started/Installing-Asterisk/Installing-Asterisk-From-Source/)
