@@ -81,7 +81,7 @@ A successful run ends with an installation summary. Failures exit nonzero and re
 
 ## MySQL access
 
-The installer leaves Ubuntu's MySQL root authentication unchanged; on a fresh server, administrative access is through the local Unix socket:
+By default, the installer leaves Ubuntu's MySQL root authentication unchanged; on a fresh server, administrative access is through the local Unix socket:
 
 ```bash
 sudo mysql
@@ -95,12 +95,35 @@ sudo mysql --defaults-extra-file=/root/ivrs-mysql.cnf
 
 Use `sudo cat /root/ivrs-mysql.cnf` in a private terminal to retrieve the application credentials for your deployment. Do not copy that file to a public repository, web root or shared log. The credentials are not reset on reruns. This account has privileges only on the IVRS database, not the entire MySQL server.
 
-Ubuntu 26.04 ships MySQL 8.4, where the older mysql_native_password plugin is disabled by default. The installer uses caching_sha2_password instead and does not weaken or reset the root account.
+Ubuntu 26.04 ships MySQL 8.4, where the older mysql_native_password plugin is disabled by default. Standard mode preserves socket authentication and uses caching_sha2_password for the application account.
+
+### Optional legacy root authentication (ProjectMata compatibility)
+
+If your IVRS deployment specifically requires password-based MySQL root login using mysql_native_password, download the installer as above and run:
+
+```bash
+sudo env IVRS_LEGACY_ROOT=1 bash install.sh
+```
+
+This mode enables mysql_native_password in a persistent MySQL configuration file, sets global and session timezones to +08:00, changes root@localhost to native password authentication, grants all privileges with grant option, flushes privileges and verifies the resulting login. A unique password is generated automatically unless a password has been provisioned privately.
+
+To use a predetermined password, provision a root-owned file at /root/ivrs-root-password (mode 0600 or 0400) containing only the password before executing the installer. The file itself also activates legacy mode. Use 8–128 ASCII letters, digits or the supported punctuation characters @!_+.,:%=-. Do not commit the secret file or put a real password into the public command or repository.
+
+The root-only client configuration is saved at /root/ivrs-mysql-root.cnf. After installation, use:
+
+```bash
+sudo mysql -u root -p
+# Or use the saved local credentials:
+sudo mysql --defaults-file=/root/ivrs-mysql-root.cnf
+```
+
+The installer recognizes the saved root credentials on reruns. It does not automatically rotate them if the supplied secret changes. The separate ivrs_app account remains available. Legacy root mode is intended only for authorized compatibility deployments on a dedicated server; mysql_native_password is deprecated and should not be used for new applications. Use a unique strong password and restrict MySQL access to trusted local clients.
 
 To check the configured timezone:
 
 ```bash
 sudo mysql -e "SELECT @@global.time_zone, @@session.time_zone, NOW(), UTC_TIMESTAMP();"
+# For legacy root mode, use sudo mysql --defaults-file=/root/ivrs-mysql-root.cnf -e with the same query.
 timedatectl
 ```
 
