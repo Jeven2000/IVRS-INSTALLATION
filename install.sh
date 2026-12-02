@@ -14,7 +14,7 @@ BASE=https://downloads.asterisk.org/pub/telephony/asterisk/old-releases
 AST=/usr/sbin/asterisk
 CREDS=/root/ivrs-mysql.cnf
 ROOT_CREDS=/root/ivrs-mysql-root.cnf
-ROOT_SECRET=/root/ivrs-root-password
+ADMIN_CREDS=/root/ivrs-mysql-admin.cnf
 APT=(apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=120)
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 step() { printf '\n[%s] %s\n' "$(date -Is)" "$*"; }
@@ -47,6 +47,25 @@ if [[ -x $AST && $("$AST" -V) != "Asterisk $VERSION" ]]; then
     die 'A different Asterisk version is installed; refusing to overwrite it.'
 fi
 
+# Ask for the desired local MySQL administrator once, before package installation.
+# Use /dev/tty so this works even when the installer is piped through bash.
+[[ -t 0 || -r /dev/tty ]] || die 'An interactive terminal is required for initial MySQL credentials.'
+printf '\nProjectMata IVRS installer - MySQL administrator setup\n'
+printf 'MySQL administrator username [root]: ' > /dev/tty
+IFS= read -r admin_user < /dev/tty || die 'Unable to read username.'
+admin_user=${admin_user:-root}
+[[ $admin_user =~ ^[A-Za-z_][A-Za-z0-9_]{0,31}$ ]] || die 'Use a MySQL username of 1-32 letters, digits or underscores.'
+[[ $admin_user != ivrs_app && $admin_user != mysql_* && $admin_user != debian_sys_maint ]] || die 'Reserved administrator username.'
+printf 'MySQL administrator password (hidden, minimum 12 characters): ' > /dev/tty
+IFS= read -rs admin_password < /dev/tty || die 'Unable to read password.'
+printf '\n' > /dev/tty
+[[ $admin_password =~ ^[A-Za-z0-9@!_+.,:%=-]{12,128}$ ]] || die 'Password must be 12-128 letters, digits or @!_+.,:%=-.'
+# The password is neither exported nor logged. Keep any pending credential file root-only.
+ADMIN_PENDING=$(mktemp "$STATE/mysql-admin.XXXXXXXX")
+chmod 0600 "$ADMIN_PENDING"
+printf '[client]\nuser=%s\npassword="%s"\nprotocol=socket\n' "$admin_user" "$admin_password" > "$ADMIN_PENDING"
+trap '[[ -z $WORK ]] || rm -rf -- "$WORK"; [[ -z $ADMIN_PENDING ]] || rm -f -- "$ADMIN_PENDING"' EXIT
+
 step 'Installing Ubuntu package prerequisites'
 "${APT[@]}" -o APT::Update::Error-Mode=any update
 "${APT[@]}" install -y ca-certificates curl wget software-properties-common
@@ -56,7 +75,9 @@ add-apt-repository -y -n universe
 "${APT[@]}" install -y \
     apache2 mysql-server php libapache2-mod-php php-cli php-mysql \
     php-mbstring php-xml php-curl php-zip php-gd php-intl php-bcmath php-redis \
-    redis-server redis-tools ffmpeg lame nodejs npm tzdata \
+    redis-server redis-tools ffmpeg lame sox libsox-fmt-all flac opus-tools vorbis-tools mpg123 nodejs npm tzdata \
+    composer jq rsync zip cron logrotate iproute2 dnsutils net-tools openssl \
+    php-soap php-ldap \
     build-essential git subversion pkg-config autoconf automake libtool \
     bison flex patch unzip xz-utils python3 \
     libjansson-dev libxml2-dev uuid-dev libncurses-dev libedit-dev \
@@ -64,11 +85,25 @@ add-apt-repository -y -n universe
     libspeex-dev libspeexdsp-dev libsrtp2-dev libopus-dev libopusfile-dev \
     libogg-dev libvorbis-dev libsndfile1-dev libgsm1-dev libspandsp-dev \
     libpopt-dev libnewt-dev liburiparser-dev libvpx-dev libx264-dev \
-    libavcodec-dev libavformat-dev libavutil-dev unixodbc-dev
+    libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libsoxr-dev libsamplerate0-dev unixodbc-dev
 # libwebm-dev is optional; it is not required for native VP8 passthrough.
-if apt-cache show libwebm-dev >/dev/null 2>&1; then
+if apt-cache show libwebm-dev 2>/dev/null | grep -q "^Package: libwebm-dev$"; then
     "${APT[@]}" install -y libwebm-dev
 fi
+
+step 'Installing Docker Engine, Compose V2 and Buildx'
+# Use Ubuntu archive packages; do not automatically remove an existing Docker CE installation.
+if dpkg-query -W -f='${Status}' docker-ce 2>/dev/null | grep -q 'install ok installed'; then
+    command -v docker >/dev/null || die 'Existing Docker CE installation is incomplete.'
+    docker compose version >/dev/null || die 'Existing Docker CE requires its Compose plugin.'
+    docker buildx version >/dev/null || die 'Existing Docker CE requires its Buildx plugin.'
+else
+    "${APT[@]}" install -y docker.io docker-compose-v2 docker-buildx
+fi
+systemctl enable --now containerd docker
+docker info --format '{{.ServerVersion}}'
+docker compose version
+docker buildx version
 
 step 'Installing phpMyAdmin without configuration dialogs'
 printf '%s\n' \
@@ -94,36 +129,12 @@ systemctl enable --now apache2 mysql redis-server
 systemctl restart apache2
 
 step 'Setting persistent Asia/Manila timezone'
-legacy_root=0
-if [[ ${IVRS_LEGACY_ROOT:-0} == 1 || -e $ROOT_SECRET || -e $ROOT_CREDS ]]; then
-    legacy_root=1
-    if [[ ! -e $ROOT_CREDS ]]; then
-        if [[ -e $ROOT_SECRET ]]; then
-            [[ -f $ROOT_SECRET && ! -L $ROOT_SECRET ]] || die 'Root secret must be a regular file.'
-            [[ $(stat -c %u "$ROOT_SECRET") == 0 && $(stat -c %a "$ROOT_SECRET") =~ ^(400|600)$ ]] || die 'Root secret must be owned by root with mode 400 or 600.'
-            root_password=$(<"$ROOT_SECRET")
-        else
-            root_password="Aa1!$(openssl rand -hex 24)"
-        fi
-        # Restrict the input alphabet to avoid SQL and option-file escaping issues.
-        [[ $root_password =~ ^[A-Za-z0-9@!_+.,:%=-]{8,128}$ ]] || die 'Use 8-128 ASCII letters, digits or @!_+.,:%=- in the root password.'
-        (umask 077; set -o noclobber; printf '[client]\nuser=root\npassword="%s"\nprotocol=socket\n' "$root_password" > "$ROOT_CREDS")
-        unset root_password
-    fi
-    [[ -f $ROOT_CREDS && ! -L $ROOT_CREDS ]] || die 'Root credentials must be a regular file.'
-    [[ $(stat -c %u "$ROOT_CREDS") == 0 && $(stat -c %a "$ROOT_CREDS") =~ ^(400|600)$ ]] || die 'Root credentials must be owned by root with mode 400 or 600.'
-    root_password=$(sed -n 's/^password="\([^"]*\)"$/\1/p' "$ROOT_CREDS")
-    [[ $root_password =~ ^[A-Za-z0-9@!_+.,:%=-]{8,128}$ ]] || die 'Invalid saved root credential format.'
-    if [[ -e $ROOT_SECRET ]]; then
-        [[ -f $ROOT_SECRET && ! -L $ROOT_SECRET && $(stat -c %u "$ROOT_SECRET") == 0 && $(stat -c %a "$ROOT_SECRET") =~ ^(400|600)$ ]] || die 'Unsafe root password file.'
-        [[ $(<"$ROOT_SECRET") == "$root_password" ]] || die 'Root password file differs from saved credentials; automatic rotation is not supported.'
-    fi
-    cat > /etc/mysql/mysql.conf.d/99-ivrs-native-password.cnf <<'EOF'
+# Legacy root authentication is required for ProjectMata compatibility.
+install -d /etc/mysql/mysql.conf.d
+cat > /etc/mysql/mysql.conf.d/99-ivrs-native-password.cnf <<'EOF'
 [mysqld]
 mysql_native_password=ON
 EOF
-fi
-timedatectl set-timezone Asia/Manila
 install -d /etc/mysql/mysql.conf.d
 cat > /etc/mysql/mysql.conf.d/99-ivrs-timezone.cnf <<'EOF'
 [mysqld]
@@ -132,9 +143,16 @@ EOF
 systemctl restart mysql
 MYSQL_ROOT=(mysql --no-defaults --protocol=socket -uroot)
 if ! "${MYSQL_ROOT[@]}" -Nse 'SELECT 1;' >/dev/null 2>&1; then
-    [[ $legacy_root == 1 ]] || die 'Cannot authenticate MySQL root via socket.'
-    MYSQL_ROOT=(mysql --defaults-file="$ROOT_CREDS" --protocol=socket -uroot)
-    "${MYSQL_ROOT[@]}" -Nse 'SELECT 1;' >/dev/null 2>&1 || die 'Cannot authenticate with saved root credentials.'
+    authenticated=0
+    for saved in "$ROOT_CREDS" "$ADMIN_CREDS" "$ADMIN_PENDING"; do
+        if [[ -f $saved && ! -L $saved && $(stat -c %u "$saved") == 0 && $(stat -c %a "$saved") =~ ^(400|600)$ ]] &&
+            mysql --defaults-file="$saved" -Nse 'SELECT 1;' >/dev/null 2>&1; then
+            MYSQL_ROOT=(mysql --defaults-file="$saved")
+            authenticated=1
+            break
+        fi
+    done
+    [[ $authenticated == 1 ]] || die 'Cannot authenticate with existing MySQL administrator. Check credentials.'
 fi
 mysql_root() { "${MYSQL_ROOT[@]}" "$@"; }
 mysql_root <<'SQL'
@@ -142,25 +160,52 @@ SET GLOBAL time_zone = '+08:00';
 SET time_zone = '+08:00';
 SELECT @@global.time_zone, @@session.time_zone, NOW(), UTC_TIMESTAMP();
 SQL
-if [[ $legacy_root == 1 ]]; then
-    step 'Configuring requested legacy MySQL root authentication'
-    # Keep the cleartext password out of the command line and installer log.
+step 'Configuring requested MySQL administrator'
+if [[ $admin_user == root ]]; then
     if ! mysql_root >/dev/null 2>&1 <<SQL
-ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '$root_password';
+ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '$admin_password';
 GRANT ALL PRIVILEGES ON *.* TO 'root'@'localhost' WITH GRANT OPTION;
 FLUSH PRIVILEGES;
 SQL
     then
-        die 'MySQL root configuration failed. Check the server error log and password policy; saved root credentials were retained.'
+        die 'MySQL root configuration failed. Check server error log and password policy.'
     fi
-    unset root_password
-    MYSQL_ROOT=(mysql --defaults-file="$ROOT_CREDS" --protocol=socket -uroot)
-    [[ $(mysql_root -Nse "SELECT plugin FROM mysql.user WHERE User='root' AND Host='localhost';") == mysql_native_password ]] || die 'Root authentication plugin verification failed.'
-    step "MySQL root password login verified; credentials: $ROOT_CREDS"
+else
+    # Do not overwrite an independently existing administrator.
+    exists=$(mysql_root -Nse "SELECT COUNT(*) FROM mysql.user WHERE User='$admin_user' AND Host='localhost';")
+    if [[ $exists == 1 ]]; then
+        mysql --defaults-file="$ADMIN_PENDING" -Nse 'SELECT 1;' >/dev/null 2>&1 ||
+            die 'The requested administrator already exists and the entered password does not authenticate.'
+        # Existing account must already use the requested plugin; do not silently replace it.
+        [[ $(mysql_root -Nse "SELECT plugin FROM mysql.user WHERE User='$admin_user' AND Host='localhost';") == mysql_native_password ]] ||
+            die 'The existing administrator uses a different authentication plugin.'
+    else
+        if ! mysql_root >/dev/null 2>&1 <<SQL
+CREATE USER '$admin_user'@'localhost' IDENTIFIED WITH mysql_native_password BY '$admin_password';
+GRANT ALL PRIVILEGES ON *.* TO '$admin_user'@'localhost' WITH GRANT OPTION;
+FLUSH PRIVILEGES;
+SQL
+        then
+            die 'MySQL administrator creation failed. Check server error log and password policy.'
+        fi
+    fi
+    # Ensure a previously created custom administrator has the expected privileges.
+    mysql_root -e "GRANT ALL PRIVILEGES ON *.* TO '$admin_user'@'localhost' WITH GRANT OPTION; FLUSH PRIVILEGES;"
 fi
+unset admin_password
+mysql --defaults-file="$ADMIN_PENDING" -Nse 'SELECT 1;' | grep -Fx 1
+[[ $(mysql --defaults-file="$ADMIN_PENDING" -Nse "SELECT plugin FROM mysql.user WHERE User='$admin_user' AND Host='localhost';") == mysql_native_password ]] || die 'Administrator authentication plugin verification failed.'
+if [[ $admin_user == root ]]; then
+    install -m 0600 "$ADMIN_PENDING" "$ROOT_CREDS"
+fi
+install -m 0600 "$ADMIN_PENDING" "$ADMIN_CREDS"
+rm -f "$ADMIN_PENDING"
+ADMIN_PENDING=
+MYSQL_ROOT=(mysql --defaults-file="$ADMIN_CREDS")
+step "MySQL administrator verified: $admin_user@localhost"
 
 step 'Preparing local IVRS database credentials'
-# The application account remains separate from root, including in legacy mode.
+# The application account remains separate from the administrator.
 # Write credentials before creating the account, so a failed run can be resumed.
 if [[ ! -f $CREDS ]]; then
     existing=$(mysql_root -Nse "SELECT COUNT(*) FROM mysql.user WHERE User='ivrs_app' AND Host='localhost';")
@@ -198,7 +243,9 @@ if [[ ! -f $STATE/asterisk-installed || ! -x $AST ]]; then
     make menuselect.makeopts
     menuselect/menuselect --enable chan_sip --enable chan_pjsip \
         --enable res_pjsip --enable res_rtp_asterisk --enable res_srtp \
-        --enable format_mp3 --enable codec_opus --disable BUILD_NATIVE \
+        --enable format_mp3 --enable codec_opus --enable codec_resample \
+        --enable format_wav --enable format_wav_gsm --enable format_sln --enable format_pcm \
+        --enable format_gsm --enable format_ogg_vorbis --disable BUILD_NATIVE \
         menuselect.makeopts
     # Cap concurrency on small machines to avoid compiler OOM.
     jobs=$(nproc)
@@ -208,7 +255,7 @@ if [[ ! -f $STATE/asterisk-installed || ! -x $AST ]]; then
     make -j"$jobs"
     make install
     ldconfig
-    for module in chan_sip chan_pjsip res_pjsip res_rtp_asterisk res_srtp format_mp3 codec_opus; do
+    for module in chan_sip chan_pjsip res_pjsip res_rtp_asterisk res_srtp format_mp3 codec_opus codec_resample format_wav format_sln format_pcm format_gsm format_ogg_vorbis; do
         [[ -s /usr/lib/asterisk/modules/$module.so ]] || die "Required module missing: $module"
     done
     [[ $("$AST" -V) == "Asterisk $VERSION" ]] || die 'Unexpected Asterisk binary version.'
@@ -334,6 +381,58 @@ fi
 systemctl daemon-reload
 systemctl enable --now asterisk
 
+step 'Installing IVRS audio conversion utility'
+install -d -m 0755 /usr/local/bin
+cat > /usr/local/bin/ivrs-audio-convert <<'AUDIO'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# != 2 ]]; then
+    echo 'Usage: ivrs-audio-convert INPUT OUTPUT' >&2
+    echo 'Output: .wav (8kHz), .wav16 (16kHz), .sln[12|16|24|32|44|48|96|192], .ulaw, .alaw, .gsm, .mp3, .ogg, .flac' >&2
+    exit 2
+fi
+in=$1
+out=$2
+[[ -f $in ]] || { echo 'Input file not found.' >&2; exit 2; }
+[[ ! -e $out ]] || { echo 'Output already exists; refusing overwrite.' >&2; exit 2; }
+# Absolute output path prevents names beginning with "-" from becoming CLI options.
+out=$(realpath -m -- "$out")
+ext=${out##*.}
+case "${ext,,}" in
+    wav) rate=8000; codec=pcm_s16le; fmt=wav ;;
+    wav16) rate=16000; codec=pcm_s16le; fmt=wav ;;
+    sln) rate=8000; codec=pcm_s16le; fmt=s16le ;;
+    sln12) rate=12000; codec=pcm_s16le; fmt=s16le ;;
+    sln16) rate=16000; codec=pcm_s16le; fmt=s16le ;;
+    sln24) rate=24000; codec=pcm_s16le; fmt=s16le ;;
+    sln32) rate=32000; codec=pcm_s16le; fmt=s16le ;;
+    sln44) rate=44100; codec=pcm_s16le; fmt=s16le ;;
+    sln48) rate=48000; codec=pcm_s16le; fmt=s16le ;;
+    sln96) rate=96000; codec=pcm_s16le; fmt=s16le ;;
+    sln192) rate=192000; codec=pcm_s16le; fmt=s16le ;;
+    ulaw) rate=8000; codec=pcm_mulaw; fmt=mulaw ;;
+    alaw) rate=8000; codec=pcm_alaw; fmt=alaw ;;
+    gsm) rate=8000; codec=libgsm; fmt=gsm ;;
+    mp3) rate=44100; codec=libmp3lame; fmt=mp3 ;;
+    ogg) rate=48000; codec=libvorbis; fmt=ogg ;;
+    flac) rate=48000; codec=flac; fmt=flac ;;
+    *) echo "Unsupported output extension: $ext" >&2; exit 2 ;;
+esac
+ffmpeg -nostdin -hide_banner -loglevel error -n -i "$(realpath -- "$in")" \
+    -map 0:a:0 -vn -ac 1 -ar "$rate" -c:a "$codec" -f "$fmt" "$out"
+printf 'Created %s | %s Hz | mono | %s\n' "$out" "$rate" "$codec"
+AUDIO
+chmod 0755 /usr/local/bin/ivrs-audio-convert
+# A generated one-second test tone verifies the conversion path without external files.
+audio_test=$(mktemp -d "$STATE/audio-test.XXXXXXXX")
+ffmpeg -nostdin -hide_banner -loglevel error -f lavfi -i 'sine=frequency=440:sample_rate=48000:duration=1' "$audio_test/input.wav"
+ivrs-audio-convert "$audio_test/input.wav" "$audio_test/output.wav"
+ivrs-audio-convert "$audio_test/input.wav" "$audio_test/output.sln16"
+[[ $(ffprobe -v error -select_streams a:0 -show_entries stream=sample_rate -of default=nw=1:nk=1 "$audio_test/output.wav") == 8000 ]] || die '8 kHz audio conversion check failed.'
+[[ $(stat -c %s "$audio_test/output.sln16") == 32000 ]] || die '16 kHz signed-linear conversion check failed.'
+rm -rf -- "$audio_test"
+sox --version
+
 step 'Validating service health and required modules'
 ready=0
 for attempt in $(seq 1 60); do
@@ -344,11 +443,11 @@ for attempt in $(seq 1 60); do
     sleep 2
 done
 [[ $ready == 1 ]] || { journalctl -u asterisk -n 60 --no-pager; die 'Asterisk did not become ready.'; }
-for module in chan_sip chan_pjsip res_pjsip res_rtp_asterisk res_srtp format_mp3 codec_opus; do
+for module in chan_sip chan_pjsip res_pjsip res_rtp_asterisk res_srtp format_mp3 codec_opus codec_resample format_wav format_sln format_pcm format_gsm format_ogg_vorbis; do
     "$AST" -rx "module show like $module.so" | awk -v m="$module.so" '$1==m && /Running/ {found=1} END {exit !found}' || die "Module not running: $module"
 done
 "$AST" -rx 'core show codecs video' | grep -i 'vp8' || die 'VP8 passthrough codec unavailable.'
-for service in apache2 mysql redis-server asterisk; do
+for service in apache2 mysql redis-server asterisk docker containerd; do
     systemctl is-active --quiet "$service" || die "$service is not active."
     systemctl is-enabled --quiet "$service" || die "$service is not enabled."
 done
@@ -356,10 +455,14 @@ done
 php -r 'foreach (["mysqli","pdo_mysql","mbstring","redis"] as $m) { if (!extension_loaded($m)) { fwrite(STDERR, "$m missing\n"); exit(1); } }'
 [[ $(mysql_root -Nse 'SELECT @@global.time_zone;') == +08:00 ]] || die 'MySQL timezone check failed.'
 apache2ctl configtest
+docker info --format '{{.ServerVersion}}'
+docker compose version
+docker buildx version
 node -v
 npm -v
 php -v
 ffmpeg -version | sed -n '1p'
 "$AST" -rx 'core show version'
 touch "$STATE/complete"
+printf 'MySQL administrator credentials: %s (root only)\nAudio conversion: ivrs-audio-convert INPUT OUTPUT\n' "$ADMIN_CREDS"
 printf '\nIVRS dependency installation complete.\nLog: %s\nDatabase credentials: %s (root only)\nAsterisk CLI: sudo asterisk -rvvvvv\nphpMyAdmin: http://127.0.0.1/phpmyadmin/ (local access only)\nConfigure your actual IVR dialplan, SIP trunks, and TLS separately.\n' "$LOG" "$CREDS"
