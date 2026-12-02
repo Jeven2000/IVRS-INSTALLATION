@@ -52,15 +52,28 @@ fi
 # Use /dev/tty so this works even when the installer is piped through bash.
 [[ -t 0 || -r /dev/tty ]] || die 'An interactive terminal is required for initial MySQL credentials.'
 printf '\nProjectMata IVRS installer - MySQL administrator setup\n'
-printf 'MySQL administrator username [root]: ' > /dev/tty
-IFS= read -r admin_user < /dev/tty || die 'Unable to read username.'
-admin_user=${admin_user:-root}
-[[ $admin_user =~ ^[A-Za-z_][A-Za-z0-9_]{0,31}$ ]] || die 'Use a MySQL username of 1-32 letters, digits or underscores.'
-[[ $admin_user != mysql_* && $admin_user != debian_sys_maint ]] || die 'Reserved administrator username.'
-printf 'MySQL administrator password (hidden): ' > /dev/tty
-IFS= read -rs admin_password < /dev/tty || die 'Unable to read password.'
-printf '\n' > /dev/tty
-[[ -n $admin_password ]] || die 'The MySQL administrator password cannot be empty.'
+while true; do
+    printf 'MySQL administrator username [root]: ' > /dev/tty
+    IFS= read -r admin_user < /dev/tty || die 'Unable to read username.'
+    admin_user=${admin_user:-root}
+    if [[ $admin_user =~ ^[A-Za-z_][A-Za-z0-9_]{0,31}$ && $admin_user != mysql_* && $admin_user != debian_sys_maint ]]; then
+        break
+    fi
+    printf 'Invalid or reserved MySQL username. Try again.\n' > /dev/tty
+done
+while true; do
+    printf 'MySQL administrator password (hidden): ' > /dev/tty
+    IFS= read -rs admin_password < /dev/tty || die 'Unable to read password.'
+    printf '\nConfirm MySQL administrator password: ' > /dev/tty
+    IFS= read -rs password_confirm < /dev/tty || die 'Unable to confirm password.'
+    printf '\n' > /dev/tty
+    if [[ -n $admin_password && $admin_password == "$password_confirm" ]]; then
+        unset password_confirm
+        break
+    fi
+    printf 'Passwords must be nonempty and match. Try again.\n' > /dev/tty
+done
+printf 'Credentials confirmed. Starting automatic installation.\n'
 # The password is neither exported nor logged. Keep any pending credential file root-only.
 ADMIN_PENDING=$(mktemp "$STATE/mysql-admin.XXXXXXXX")
 chmod 0600 "$ADMIN_PENDING"
@@ -148,7 +161,7 @@ printf '%s\n' \
     | debconf-set-selections
 "${APT[@]}" install -y phpmyadmin
 phpenmod mbstring redis
-# Use the package's own Apache settings, but restrict its URL to local clients.
+# Use the package's Apache settings and permit local/private LAN access.
 if [[ -L /etc/apache2/conf-enabled/phpmyadmin.conf ]]; then
     a2disconf phpmyadmin
 fi
@@ -156,7 +169,11 @@ test -r /etc/phpmyadmin/apache.conf
 cat > /etc/apache2/conf-available/ivrs-phpmyadmin.conf <<'EOF'
 Include /etc/phpmyadmin/apache.conf
 <Location "/phpmyadmin">
-    Require local
+    <RequireAny>
+        Require local
+        Require ip 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+        Require ip fc00::/7
+    </RequireAny>
 </Location>
 EOF
 # Public service configuration is not a credential file.
@@ -175,6 +192,26 @@ fi
 apache2ctl configtest
 systemctl enable --now apache2 mysql redis-server
 systemctl restart apache2
+
+# Determine the primary LAN IPv4 address, excluding Docker bridge interfaces.
+LAN_IP=$(ip -4 -o route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src") {print $(i+1); exit}}' || true)
+is_private_ipv4() {
+    [[ $1 =~ ^10\. || $1 =~ ^192\.168\. || $1 =~ ^172\.(1[6-9]|2[0-9]|3[01])\. ]]
+}
+if ! is_private_ipv4 "$LAN_IP"; then
+    LAN_IP=
+    while read -r ip_addr; do
+        if is_private_ipv4 "$ip_addr"; then LAN_IP=$ip_addr; break; fi
+    done < <(ip -4 -o addr show scope global | awk '$2 !~ /^(docker|br-|veth|virbr|cni|flannel)/ {split($4,a,"/"); print a[1]}')
+fi
+PMA_URL="http://${LAN_IP:-127.0.0.1}/phpmyadmin/"
+pma_check() {
+    local status
+    status=$(curl --noproxy '*' -sS -L --max-time 20 -o /dev/null -w '%{http_code}' "$PMA_URL") || return 1
+    [[ $status == 200 ]]
+}
+pma_check || die "phpMyAdmin HTTP check failed for $PMA_URL. Inspect Apache configuration and logs."
+step "phpMyAdmin available at $PMA_URL"
 
 step 'Setting persistent Asia/Manila timezone'
 timedatectl set-timezone Asia/Manila
@@ -257,7 +294,7 @@ SQL
     fi
     mysql_root -e "GRANT ALL PRIVILEGES ON *.* TO '$admin_user'@'localhost' WITH GRANT OPTION;"
 fi
-unset admin_password sql_password
+unset sql_password
 # Reconnect using the new credentials before issuing any further SQL.
 mysql --defaults-file="$ADMIN_PENDING" -Nse 'SELECT 1;' | grep -Fx 1
 if [[ $admin_user == root ]]; then
@@ -274,8 +311,8 @@ step 'Clean database setup: no application databases or additional users created
 
 step "Building Asterisk ${ASTERISK_VERSION}"
 rebuild=0
-if [[ ! -f $STATE/asterisk-installed || ! -x $AST ]]; then rebuild=1; fi
-for module in chan_sip chan_pjsip res_pjsip res_rtp_asterisk res_srtp format_mp3 codec_opus codec_resample format_wav format_wav_gsm format_sln format_pcm format_gsm format_ogg_vorbis; do
+if [[ ! -x $AST ]] || [[ $("$AST" -V) != "Asterisk ${ASTERISK_VERSION}" ]]; then rebuild=1; fi
+for module in chan_sip chan_pjsip res_pjsip res_rtp_asterisk res_srtp format_mp3 codec_resample format_wav format_wav_gsm format_sln format_pcm format_gsm format_ogg_vorbis; do
     [[ -s /usr/lib/asterisk/modules/$module.so ]] || rebuild=1
 done
 if [[ $rebuild == 1 ]]; then
@@ -303,7 +340,7 @@ if [[ $rebuild == 1 ]]; then
     make menuselect.makeopts
     menuselect/menuselect --enable chan_sip --enable chan_pjsip \
         --enable res_pjsip --enable res_rtp_asterisk --enable res_srtp \
-        --enable format_mp3 --enable codec_opus --enable codec_resample \
+        --enable format_mp3 --disable codec_opus --enable codec_resample \
         --enable format_wav --enable format_wav_gsm --enable format_sln --enable format_pcm \
         --enable format_gsm --enable format_ogg_vorbis --disable BUILD_NATIVE \
         menuselect.makeopts
@@ -315,13 +352,39 @@ if [[ $rebuild == 1 ]]; then
     make -j"$jobs"
     make install
     ldconfig
-    for module in chan_sip chan_pjsip res_pjsip res_rtp_asterisk res_srtp format_mp3 codec_opus codec_resample format_wav format_wav_gsm format_sln format_pcm format_gsm format_ogg_vorbis; do
+    for module in chan_sip chan_pjsip res_pjsip res_rtp_asterisk res_srtp format_mp3 codec_resample format_wav format_wav_gsm format_sln format_pcm format_gsm format_ogg_vorbis; do
         [[ -s /usr/lib/asterisk/modules/$module.so ]] || die "Required module missing: $module"
     done
     [[ $("$AST" -V) == "Asterisk ${ASTERISK_VERSION}" ]] || die 'Unexpected Asterisk binary version.'
-    touch "$STATE/asterisk-installed"
     cd /
 fi
+
+# codec_opus is a separate vendor binary, not a source-built module.
+# A missing Opus codec must never force recompilation of a complete PBX.
+opus_installed=0
+if [[ ! -s /usr/lib/asterisk/modules/codec_opus.so ]]; then
+    step 'Installing official Asterisk 20 amd64 Opus transcoder'
+    if [[ -z $WORK ]]; then WORK=$(mktemp -d /usr/src/ivrs-asterisk.XXXXXXXX); fi
+    opus_dir=$(mktemp -d "$WORK/opus.XXXXXXXX")
+    opus_archive=codec_opus-20.0_1.3.0-x86_64.tar.gz
+    opus_url=https://downloads.digium.com/pub/telephony/codec_opus/asterisk-20.0/x86-64
+    curl --fail --show-error --location --retry 4 --connect-timeout 20 \
+        -o "$opus_dir/$opus_archive" "$opus_url/$opus_archive"
+    # SHA-512 pinned from the published asterisk-opus package manifest.
+    (cd "$opus_dir"; printf '%s  %s\n' \
+        d98402be9cb12a9fefee427b4641e4e11873e04fe275d060ef8c272d4830a4c2227cac94963bb1bf19450487e5c6c381171328383192309c4f05250d6d759da2 \
+        "$opus_archive" | sha512sum --check --strict)
+    tar --no-same-owner --no-same-permissions -xzf "$opus_dir/$opus_archive" -C "$opus_dir"
+    opus_so=$(find "$opus_dir" -type f -name codec_opus.so -print -quit)
+    opus_doc=$(find "$opus_dir" -type f -name codec_opus_config-en_US.xml -print -quit)
+    [[ -n $opus_so && -s $opus_so && -n $opus_doc && -s $opus_doc ]] || die 'Vendor Opus archive did not contain the expected module and documentation.'
+    install -o root -g root -m 0644 "$opus_so" /usr/lib/asterisk/modules/codec_opus.so
+    install -d -m 0755 /var/lib/asterisk/documentation/thirdparty
+    install -o root -g root -m 0644 "$opus_doc" /var/lib/asterisk/documentation/thirdparty/codec_opus_config-en_US.xml
+    opus_installed=1
+fi
+[[ -s /usr/lib/asterisk/modules/codec_opus.so ]] || die 'Opus transcoder installation failed.'
+touch "$STATE/asterisk-installed"
 
 step 'Configuring Asterisk service and safe initial settings'
 if ! getent group asterisk >/dev/null; then groupadd --system asterisk; fi
@@ -400,6 +463,10 @@ write_config /etc/asterisk/ari.conf <<'EOF'
 [general]
 enabled=no
 EOF
+write_config /etc/asterisk/codecs.conf <<'EOF'
+[opus]
+type=opus
+EOF
 write_config /etc/asterisk/rtp.conf <<'EOF'
 [general]
 rtpstart=10000
@@ -442,7 +509,7 @@ chown root:root /etc/systemd/system/asterisk.service
 chmod 0644 /etc/systemd/system/asterisk.service
 systemctl daemon-reload
 systemctl enable --now asterisk
-if [[ $rebuild == 1 ]]; then systemctl restart asterisk; fi
+if [[ $rebuild == 1 || $opus_installed == 1 ]]; then systemctl restart asterisk; fi
 
 step 'Installing IVRS audio conversion utility'
 install -d -m 0755 /usr/local/bin
@@ -530,6 +597,30 @@ npm -v
 php -v
 ffmpeg -version | sed -n '1p'
 "$AST" -rx 'core show version'
+pma_check || die "Final phpMyAdmin HTTP check failed: $PMA_URL"
 touch "$STATE/complete"
 printf 'MySQL administrator credentials: %s (root only)\nAudio conversion: ivrs-audio-convert INPUT OUTPUT\n' "$ADMIN_CREDS"
-printf '\nIVRS dependency installation complete.\nLog: %s\nAsterisk CLI: sudo asterisk -rvvvvv\nphpMyAdmin: http://127.0.0.1/phpmyadmin/ (local access only)\nConfigure your application database, IVR dialplan, SIP trunks, and TLS separately.\n' "$LOG"
+printf '\nIVRS dependency installation complete.\nLog: %s\nAsterisk CLI: sudo asterisk -rvvvvv\nphpMyAdmin: %s\nConfigure your application database, IVR dialplan, SIP trunks, and TLS separately.\n' "$LOG" "$PMA_URL"
+# Display password only to the operator's controlling terminal, never via tee or logs.
+{
+    printf '\n============================================================\n'
+    printf '                 IVRS INSTALLATION SUCCESSFUL\n'
+    printf '============================================================\n'
+    printf 'Ubuntu:             %s\n' "$PRETTY_NAME"
+    printf 'Asterisk:           %s\n' "$ASTERISK_VERSION"
+    printf 'Server LAN IPv4:    %s\n' "${LAN_IP:-not detected}"
+    printf 'phpMyAdmin URL:     %s\n' "$PMA_URL"
+    printf 'MySQL host:         localhost\n'
+    printf 'MySQL port:         3306 (default)\n'
+    printf 'MySQL username:     %s\n' "$admin_user"
+    printf 'MySQL password:     %s\n' "$admin_password"
+    printf 'MySQL timezone:     +08:00\n'
+    printf 'Database:           No application database created\n'
+    printf 'Credentials file:   %s (root only)\n' "$ADMIN_CREDS"
+    printf 'Asterisk CLI:       sudo asterisk -rvvvvv\n'
+    printf 'Audio conversion:   ivrs-audio-convert INPUT OUTPUT\n'
+    printf 'Installation log:   %s\n' "$LOG"
+    printf '============================================================\n'
+    printf 'Keep this terminal private. Use HTTPS or an SSH tunnel for secure database administration.\n'
+} > /dev/tty
+unset admin_password
