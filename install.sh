@@ -12,7 +12,6 @@ STATE=/var/lib/ivrs-installer
 LOG=/var/log/ivrs-install.log
 BASE=https://downloads.asterisk.org/pub/telephony/asterisk/old-releases
 AST=/usr/sbin/asterisk
-CREDS=/root/ivrs-mysql.cnf
 ROOT_CREDS=/root/ivrs-mysql-root.cnf
 ADMIN_CREDS=/root/ivrs-mysql-admin.cnf
 APT=(apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=120)
@@ -35,12 +34,11 @@ trap 'rc=$?; printf "Installation failed (exit %s, line %s). See %s\n" "$rc" "$L
 WORK=
 trap '[[ -z $WORK ]] || rm -rf -- "$WORK"' EXIT
 
-# Refuse to replace an independently installed PBX or existing MySQL account.
+# Refuse to replace an independently installed PBX.
 if [[ ! -f $STATE/managed ]]; then
     if command -v asterisk >/dev/null || [[ -e /etc/asterisk/asterisk.conf ]] || systemctl cat asterisk.service >/dev/null 2>&1; then
         die 'Existing Asterisk installation detected. Use a clean server; no automatic replacement is performed.'
     fi
-    [[ ! -e $CREDS ]] || die 'Existing IVRS credential file detected.'
     touch "$STATE/managed"
 fi
 if [[ -x $AST && $("$AST" -V) != "Asterisk $VERSION" ]]; then
@@ -55,15 +53,19 @@ printf 'MySQL administrator username [root]: ' > /dev/tty
 IFS= read -r admin_user < /dev/tty || die 'Unable to read username.'
 admin_user=${admin_user:-root}
 [[ $admin_user =~ ^[A-Za-z_][A-Za-z0-9_]{0,31}$ ]] || die 'Use a MySQL username of 1-32 letters, digits or underscores.'
-[[ $admin_user != ivrs_app && $admin_user != mysql_* && $admin_user != debian_sys_maint ]] || die 'Reserved administrator username.'
-printf 'MySQL administrator password (hidden, minimum 12 characters): ' > /dev/tty
+[[ $admin_user != mysql_* && $admin_user != debian_sys_maint ]] || die 'Reserved administrator username.'
+printf 'MySQL administrator password (hidden): ' > /dev/tty
 IFS= read -rs admin_password < /dev/tty || die 'Unable to read password.'
 printf '\n' > /dev/tty
-[[ $admin_password =~ ^[A-Za-z0-9@!_+.,:%=-]{12,128}$ ]] || die 'Password must be 12-128 letters, digits or @!_+.,:%=-.'
+[[ -n $admin_password ]] || die 'The MySQL administrator password cannot be empty.'
 # The password is neither exported nor logged. Keep any pending credential file root-only.
 ADMIN_PENDING=$(mktemp "$STATE/mysql-admin.XXXXXXXX")
 chmod 0600 "$ADMIN_PENDING"
-printf '[client]\nuser=%s\npassword="%s"\nprotocol=socket\n' "$admin_user" "$admin_password" > "$ADMIN_PENDING"
+# Escape backslashes and double quotes for the MySQL option file.
+cnf_password=${admin_password//\\/\\\\}
+cnf_password=${cnf_password//\"/\\\"}
+printf '[client]\nuser=%s\npassword="%s"\nprotocol=socket\n' "$admin_user" "$cnf_password" > "$ADMIN_PENDING"
+unset cnf_password
 trap '[[ -z $WORK ]] || rm -rf -- "$WORK"; [[ -z $ADMIN_PENDING ]] || rm -f -- "$ADMIN_PENDING"' EXIT
 
 step 'Installing Ubuntu package prerequisites'
@@ -124,11 +126,17 @@ Include /etc/phpmyadmin/apache.conf
 </Location>
 EOF
 a2enconf ivrs-phpmyadmin
+# A local default ServerName suppresses AH00558 without changing virtual hosts.
+if ! grep -RqsE '^[[:space:]]*ServerName[[:space:]]+' /etc/apache2/apache2.conf /etc/apache2/conf-enabled; then
+    printf 'ServerName localhost\n' > /etc/apache2/conf-available/ivrs-servername.conf
+    a2enconf ivrs-servername
+fi
 apache2ctl configtest
 systemctl enable --now apache2 mysql redis-server
 systemctl restart apache2
 
 step 'Setting persistent Asia/Manila timezone'
+timedatectl set-timezone Asia/Manila
 # Legacy root authentication is required for ProjectMata compatibility.
 install -d /etc/mysql/mysql.conf.d
 cat > /etc/mysql/mysql.conf.d/99-ivrs-native-password.cnf <<'EOF'
@@ -161,40 +169,52 @@ SET time_zone = '+08:00';
 SELECT @@global.time_zone, @@session.time_zone, NOW(), UTC_TIMESTAMP();
 SQL
 step 'Configuring requested MySQL administrator'
+# Do not create any application database or secondary application account.
+# Root already has its administrative privileges on a stock Ubuntu MySQL server.
+# Re-granting ALL to root is unnecessary and can fail on dynamic privileges.
+plugin=$(mysql_root -Nse "SELECT PLUGIN_STATUS FROM INFORMATION_SCHEMA.PLUGINS WHERE PLUGIN_NAME='mysql_native_password';")
+[[ $plugin == ACTIVE ]] || die 'MySQL native password plugin is not active; inspect the MySQL service configuration.'
+# Use SQL-standard quote escaping and disable backslash escapes for this session.
+sql_password=${admin_password//\'/\'\'}
+# Report the actual MySQL error code, without risking disclosure of the password.
+apply_account_sql() {
+    local output rc=0
+    output=$(mysql_root --binary-mode --batch 2>&1) || rc=$?
+    if (( rc != 0 )); then
+        printf '%s\n' "$output" | awk '/^ERROR [0-9]+ / {print $1, $2, $3; found=1} END {if (!found) print "MySQL client failed without a server error code."}' >&2
+        die 'MySQL account configuration failed. The error code above identifies the server-side failure.'
+    fi
+}
 if [[ $admin_user == root ]]; then
-    if ! mysql_root >/dev/null 2>&1 <<SQL
-ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '$admin_password';
-GRANT ALL PRIVILEGES ON *.* TO 'root'@'localhost' WITH GRANT OPTION;
-FLUSH PRIVILEGES;
+    # Skip a redundant ALTER if the selected password already works with native auth.
+    if ! mysql --defaults-file="$ADMIN_PENDING" -Nse 'SELECT 1;' >/dev/null 2>&1 ||
+        [[ $(mysql_root -Nse "SELECT plugin FROM mysql.user WHERE User='root' AND Host='localhost';") != mysql_native_password ]]; then
+        apply_account_sql <<SQL
+SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';
+ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '$sql_password';
 SQL
-    then
-        die 'MySQL root configuration failed. Check server error log and password policy.'
     fi
 else
-    # Do not overwrite an independently existing administrator.
+    # Only the administrator explicitly requested by the operator is created.
     exists=$(mysql_root -Nse "SELECT COUNT(*) FROM mysql.user WHERE User='$admin_user' AND Host='localhost';")
-    if [[ $exists == 1 ]]; then
-        mysql --defaults-file="$ADMIN_PENDING" -Nse 'SELECT 1;' >/dev/null 2>&1 ||
-            die 'The requested administrator already exists and the entered password does not authenticate.'
-        # Existing account must already use the requested plugin; do not silently replace it.
-        [[ $(mysql_root -Nse "SELECT plugin FROM mysql.user WHERE User='$admin_user' AND Host='localhost';") == mysql_native_password ]] ||
-            die 'The existing administrator uses a different authentication plugin.'
-    else
-        if ! mysql_root >/dev/null 2>&1 <<SQL
-CREATE USER '$admin_user'@'localhost' IDENTIFIED WITH mysql_native_password BY '$admin_password';
-GRANT ALL PRIVILEGES ON *.* TO '$admin_user'@'localhost' WITH GRANT OPTION;
-FLUSH PRIVILEGES;
+    if [[ $exists == 0 ]]; then
+        apply_account_sql <<SQL
+SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';
+CREATE USER '$admin_user'@'localhost' IDENTIFIED WITH mysql_native_password BY '$sql_password';
 SQL
-        then
-            die 'MySQL administrator creation failed. Check server error log and password policy.'
-        fi
+    else
+        mysql --defaults-file="$ADMIN_PENDING" -Nse 'SELECT 1;' >/dev/null 2>&1 ||
+            die 'The requested administrator already exists and the supplied password does not authenticate.'
+        apply_account_sql <<SQL
+SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';
+ALTER USER '$admin_user'@'localhost' IDENTIFIED WITH mysql_native_password BY '$sql_password';
+SQL
     fi
-    # Ensure a previously created custom administrator has the expected privileges.
-    mysql_root -e "GRANT ALL PRIVILEGES ON *.* TO '$admin_user'@'localhost' WITH GRANT OPTION; FLUSH PRIVILEGES;"
+    mysql_root -e "GRANT ALL PRIVILEGES ON *.* TO '$admin_user'@'localhost' WITH GRANT OPTION;"
 fi
-unset admin_password
+unset admin_password sql_password
+# Reconnect using the new credentials before issuing any further SQL.
 mysql --defaults-file="$ADMIN_PENDING" -Nse 'SELECT 1;' | grep -Fx 1
-[[ $(mysql --defaults-file="$ADMIN_PENDING" -Nse "SELECT plugin FROM mysql.user WHERE User='$admin_user' AND Host='localhost';") == mysql_native_password ]] || die 'Administrator authentication plugin verification failed.'
 if [[ $admin_user == root ]]; then
     install -m 0600 "$ADMIN_PENDING" "$ROOT_CREDS"
 fi
@@ -202,29 +222,10 @@ install -m 0600 "$ADMIN_PENDING" "$ADMIN_CREDS"
 rm -f "$ADMIN_PENDING"
 ADMIN_PENDING=
 MYSQL_ROOT=(mysql --defaults-file="$ADMIN_CREDS")
+mysql_root -e 'FLUSH PRIVILEGES;'
+mysql_root -e 'SHOW GRANTS FOR CURRENT_USER();'
 step "MySQL administrator verified: $admin_user@localhost"
-
-step 'Preparing local IVRS database credentials'
-# The application account remains separate from the administrator.
-# Write credentials before creating the account, so a failed run can be resumed.
-if [[ ! -f $CREDS ]]; then
-    existing=$(mysql_root -Nse "SELECT COUNT(*) FROM mysql.user WHERE User='ivrs_app' AND Host='localhost';")
-    [[ $existing == 0 ]] || die 'ivrs_app already exists; refusing to reset its password.'
-    password="Aa1!$(openssl rand -hex 24)"
-    (umask 077; set -o noclobber; printf '[client]\nuser=ivrs_app\npassword="%s"\nhost=localhost\nprotocol=socket\ndatabase=ivrs\n' "$password" > "$CREDS")
-    unset password
-fi
-chmod 0600 "$CREDS"
-password=$(sed -n 's/^password="\([^"]*\)"$/\1/p' "$CREDS")
-[[ $password =~ ^Aa1![a-f0-9]{48}$ ]] || die 'Unexpected IVRS credential file format.'
-mysql_root <<SQL
-CREATE DATABASE IF NOT EXISTS ivrs CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-CREATE USER IF NOT EXISTS 'ivrs_app'@'localhost' IDENTIFIED WITH caching_sha2_password BY '$password';
-GRANT ALL PRIVILEGES ON ivrs.* TO 'ivrs_app'@'localhost';
-SQL
-unset password
-mysql --defaults-extra-file="$CREDS" -Nse 'SELECT DATABASE();' | grep -Fx ivrs
-# This does not configure phpMyAdmin's optional advanced-feature control database.
+step 'Clean database setup: no application databases or additional users created.'
 
 step "Building Asterisk $VERSION"
 rebuild=0
@@ -479,4 +480,4 @@ ffmpeg -version | sed -n '1p'
 "$AST" -rx 'core show version'
 touch "$STATE/complete"
 printf 'MySQL administrator credentials: %s (root only)\nAudio conversion: ivrs-audio-convert INPUT OUTPUT\n' "$ADMIN_CREDS"
-printf '\nIVRS dependency installation complete.\nLog: %s\nDatabase credentials: %s (root only)\nAsterisk CLI: sudo asterisk -rvvvvv\nphpMyAdmin: http://127.0.0.1/phpmyadmin/ (local access only)\nConfigure your actual IVR dialplan, SIP trunks, and TLS separately.\n' "$LOG" "$CREDS"
+printf '\nIVRS dependency installation complete.\nLog: %s\nAsterisk CLI: sudo asterisk -rvvvvv\nphpMyAdmin: http://127.0.0.1/phpmyadmin/ (local access only)\nConfigure your application database, IVR dialplan, SIP trunks, and TLS separately.\n' "$LOG"
