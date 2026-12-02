@@ -9,10 +9,9 @@ export LC_ALL=C
 export DEBIAN_FRONTEND=noninteractive DEBIAN_PRIORITY=critical NEEDRESTART_MODE=a
 export UCF_FORCE_CONFFOLD=1
 
-VERSION=20.19.0
 STATE=/var/lib/ivrs-installer
 LOG=/var/log/ivrs-install.log
-BASE=https://downloads.asterisk.org/pub/telephony/asterisk/old-releases
+BASE=https://downloads.asterisk.org/pub/telephony/asterisk/releases
 AST=/usr/sbin/asterisk
 ROOT_CREDS=/root/ivrs-mysql-root.cnf
 ADMIN_CREDS=/root/ivrs-mysql-admin.cnf
@@ -21,6 +20,8 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 step() { printf '\n[%s] %s\n' "$(date -Is)" "$*"; }
 [[ $EUID -eq 0 ]] || die 'Run using sudo bash install.sh.'
 source /etc/os-release
+# /etc/os-release defines VERSION; keep the PBX release independent.
+readonly ASTERISK_VERSION=20.19.0
 [[ $ID == ubuntu && $VERSION_ID == 26.04 ]] || die 'Ubuntu 26.04 LTS (including 26.04.1) is required.'
 [[ $(dpkg --print-architecture) == amd64 ]] || die 'This build targets amd64, including the vendor Opus codec.'
 [[ -d /run/systemd/system ]] || die 'A systemd-based Ubuntu Server is required.'
@@ -43,7 +44,7 @@ if [[ ! -f $STATE/managed ]]; then
     fi
     touch "$STATE/managed"
 fi
-if [[ -x $AST && $("$AST" -V) != "Asterisk $VERSION" ]]; then
+if [[ -x $AST && $("$AST" -V) != "Asterisk ${ASTERISK_VERSION}" ]]; then
     die 'A different Asterisk version is installed; refusing to overwrite it.'
 fi
 
@@ -271,7 +272,7 @@ mysql_root -e 'SHOW GRANTS FOR CURRENT_USER();'
 step "MySQL administrator verified: $admin_user@localhost"
 step 'Clean database setup: no application databases or additional users created.'
 
-step "Building Asterisk $VERSION"
+step "Building Asterisk ${ASTERISK_VERSION}"
 rebuild=0
 if [[ ! -f $STATE/asterisk-installed || ! -x $AST ]]; then rebuild=1; fi
 for module in chan_sip chan_pjsip res_pjsip res_rtp_asterisk res_srtp format_mp3 codec_opus codec_resample format_wav format_wav_gsm format_sln format_pcm format_gsm format_ogg_vorbis; do
@@ -280,20 +281,21 @@ done
 if [[ $rebuild == 1 ]]; then
     WORK=$(mktemp -d /usr/src/ivrs-asterisk.XXXXXXXX)
     cd "$WORK"
-    archive="asterisk-$VERSION.tar.gz"
+    archive="asterisk-${ASTERISK_VERSION}.tar.gz"
+    step "Downloading $archive and its SHA-256 checksum"
     # Upstream may move a release between the active and historical archives.
     downloaded=0
-    for mirror in "$BASE" https://downloads.asterisk.org/pub/telephony/asterisk/releases; do
+    for mirror in "$BASE" https://downloads.asterisk.org/pub/telephony/asterisk/old-releases "https://github.com/asterisk/asterisk/releases/download/$ASTERISK_VERSION"; do
         if curl --fail --show-error --location --retry 4 -o "$archive" "$mirror/$archive" &&
-            curl --fail --show-error --location --retry 4 -o "asterisk-$VERSION.sha256" "$mirror/asterisk-$VERSION.sha256"; then
+            curl --fail --show-error --location --retry 4 -o "asterisk-${ASTERISK_VERSION}.sha256" "$mirror/asterisk-${ASTERISK_VERSION}.sha256"; then
             downloaded=1
             break
         fi
     done
     [[ $downloaded == 1 ]] || die 'Unable to download the pinned source archive and its checksum.'
-    sha256sum --check --strict "asterisk-$VERSION.sha256"
+    sha256sum --check --strict "asterisk-${ASTERISK_VERSION}.sha256"
     tar -xzf "$archive"
-    cd "asterisk-$VERSION"
+    cd "asterisk-${ASTERISK_VERSION}"
     # Asterisk's upstream MP3 and bundled PJSIP downloads are performed by the build.
     bash contrib/scripts/get_mp3_source.sh
     ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var \
@@ -316,7 +318,7 @@ if [[ $rebuild == 1 ]]; then
     for module in chan_sip chan_pjsip res_pjsip res_rtp_asterisk res_srtp format_mp3 codec_opus codec_resample format_wav format_wav_gsm format_sln format_pcm format_gsm format_ogg_vorbis; do
         [[ -s /usr/lib/asterisk/modules/$module.so ]] || die "Required module missing: $module"
     done
-    [[ $("$AST" -V) == "Asterisk $VERSION" ]] || die 'Unexpected Asterisk binary version.'
+    [[ $("$AST" -V) == "Asterisk ${ASTERISK_VERSION}" ]] || die 'Unexpected Asterisk binary version.'
     touch "$STATE/asterisk-installed"
     cd /
 fi
@@ -497,7 +499,7 @@ sox --version
 step 'Validating service health and required modules'
 ready=0
 for attempt in $(seq 1 60); do
-    if "$AST" -rx 'core waitfullybooted' >/dev/null 2>&1 && "$AST" -rx 'core show version' 2>/dev/null | grep -Fq "Asterisk $VERSION "; then
+    if "$AST" -rx 'core waitfullybooted' >/dev/null 2>&1 && "$AST" -rx 'core show version' 2>/dev/null | grep -Fq "Asterisk ${ASTERISK_VERSION} "; then
         ready=1
         break
     fi
