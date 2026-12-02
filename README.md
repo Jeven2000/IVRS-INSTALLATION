@@ -53,7 +53,7 @@ Use a fresh server or a snapshot-backed test VM. The installer is not an in-plac
 | Component | Installation / configuration |
 | --- | --- |
 | Apache HTTP Server | Ubuntu packages, enabled at boot |
-| MySQL | Ubuntu MySQL 8.4 series; local database and Asia/Manila timezone |
+| MySQL | Ubuntu MySQL 8.4 series; administrator-only setup and Asia/Manila timezone |
 | PHP | Ubuntu default PHP (8.5 on 26.04), Apache module, CLI and common extensions |
 | phpMyAdmin | Noninteractive package installation; local-only web access |
 | Redis | Redis server, CLI and PHP Redis extension |
@@ -78,7 +78,7 @@ The installer first collects MySQL administrator credentials before installing p
 2. Enable the Ubuntu Universe repository and install build and application dependencies.
 3. Install Apache, MySQL, PHP, phpMyAdmin, Redis, Docker, Compose, Buildx, FFmpeg, SoX, LAME, audio tools, Node.js and npm.
 4. Configure the server timezone and persistent MySQL offset of +08:00.
-5. Configure the chosen MySQL administrator and a separate randomly generated database-scoped application account.
+5. Configure only the chosen MySQL administrator; no application database or user is created.
 6. Download Asterisk 20.19.0 and its published SHA-256 checksum from the official archive.
 7. Build Asterisk with bundled PJSIP and noninteractive Menuselect options.
 8. Configure the Asterisk system user, writable runtime directories and native systemd unit.
@@ -89,19 +89,22 @@ A successful run ends with an installation summary. Failures exit nonzero and re
 
 ## MySQL administrator credentials
 
-The installer asks for your preferred local MySQL administrator **once at startup**:
+At startup the installer asks only for your desired local MySQL administrator username and password:
 
 ```text
 MySQL administrator username [root]:
-MySQL administrator password (hidden, minimum 12 characters):
+MySQL administrator password (hidden):
 ```
 
-Press Enter for the default username root, or enter your own administrator username. Enter a unique password of 12–128 ASCII letters, digits or the supported punctuation @!_+.,:%=-. The password is not echoed, published in the repository or passed on a process command line. After this initial input, installation proceeds automatically without further configuration dialogs. An interactive terminal is required; unattended cloud-init deployments need a different credential provisioning workflow.
+Press Enter for root or specify a custom administrative username. Enter your chosen password; input is hidden. The installer accepts nonempty passwords including special characters such as @ and does not impose its own minimum-length or character-composition rule. MySQL's own password policy remains in effect if configured. Use a strong, unique password.
 
-- If root is selected, the installer enables mysql_native_password on MySQL 8.4, changes root@localhost to password authentication, grants global administrative privileges with grant option, flushes privileges and verifies login.
-- If a different username is selected, the installer creates that local administrator with the same privileges and legacy plugin. Existing root authentication is preserved; an existing custom account must authenticate with the supplied password and already use the native plugin.
+After these two inputs, the remaining installation is automatic.
+
+- For root, the installer enables mysql_native_password on MySQL 8.4, updates root@localhost to use the entered password, preserves existing administrative privileges and reconnects with the new credentials. It does not unnecessarily re-grant global privileges to the built-in root account.
+- For a custom username, only the requested local administrator is created and granted global privileges with grant option. Existing root authentication is preserved. An existing custom account must authenticate with the supplied password before modification.
 - Both global and session timezones are set to +08:00 and the server default persists across restarts.
-- The deprecated mysql_native_password plugin is retained for ProjectMata compatibility. Prefer modern authentication and database-scoped accounts for new applications.
+- **No application database, ivrs_db, ivrs_app or other application account is created.** MySQL's standard system schemas and accounts remain intact. Existing user databases and accounts are never deleted.
+- The deprecated mysql_native_password plugin is retained for legacy ProjectMata compatibility. New applications should prefer modern authentication and database-scoped accounts.
 
 Log in with the username entered during installation:
 
@@ -111,21 +114,17 @@ mysql -u root -p
 sudo mysql --defaults-file=/root/ivrs-mysql-admin.cnf
 ```
 
-The chosen administrator credential file is root-owned and mode 0600. On reruns, existing saved credentials may be used to authenticate before applying the chosen root password. Keep the credential files private. Do not store them in an application web root or Git.
-
-The separate **ivrs_app** account has privileges only on the **ivrs** database. Its generated credentials remain in /root/ivrs-mysql.cnf:
-
-```bash
-sudo mysql --defaults-extra-file=/root/ivrs-mysql.cnf
-```
+The administrator client configuration is root-owned and mode 0600. On reruns, the installer tries local socket authentication, saved administrator credentials and the newly entered credentials. Keep these files private. If the previous release changed the root password before reporting an error, enter that same password on the rerun. The installer does not reset an unknown existing administrator password or bypass MySQL authentication.
 
 Verify timezone and authentication:
 
 ```bash
 sudo mysql --defaults-file=/root/ivrs-mysql-admin.cnf -e "SELECT @@global.time_zone, @@session.time_zone, NOW(), UTC_TIMESTAMP();"
-sudo mysql --defaults-file=/root/ivrs-mysql-admin.cnf -e "SELECT user,host,plugin FROM mysql.user WHERE host='localhost';"
+sudo mysql --defaults-file=/root/ivrs-mysql-admin.cnf -e "SHOW GRANTS FOR CURRENT_USER();"
 timedatectl
 ```
+
+MySQL errors are reported by server error code without exposing the entered password. For example, 1819 denotes a server password-policy rejection, 1524 indicates an unavailable authentication plugin, and 1045 indicates access denial. No application schema import is included; deploy your IVRS database separately.
 
 ## phpMyAdmin
 
@@ -141,7 +140,7 @@ For remote administration, establish an SSH tunnel from your workstation:
 ssh -L 8080:127.0.0.1:80 your-user@your-server
 ```
 
-Open `http://127.0.0.1:8080/phpmyadmin/` in your workstation browser and sign in using the IVRS application account. Keep phpMyAdmin restricted to local connections; do not publish it through a reverse proxy or tunnel accessible to untrusted clients. Its optional internal control database is not installed.
+Open `http://127.0.0.1:8080/phpmyadmin/` in your workstation browser and sign in using your selected MySQL administrator (or a restricted account you create later). Keep phpMyAdmin restricted to local connections; do not publish it through a reverse proxy or tunnel accessible to untrusted clients. Its optional internal control database is not installed.
 
 ## Asterisk management
 
@@ -315,14 +314,14 @@ sudo journalctl -u apache2 -n 100 --no-pager
 
 ## Rerunning the installer
 
-Run `sudo bash install.sh` again after resolving a failure. The installer serializes its own runs, preserves existing Asterisk configuration files and generated application credentials. You are prompted for the desired administrator on each invocation. The installer skips rebuilding the pinned version when the required modules are already installed. It does not automatically replace independently installed Asterisk instances or different versions. Package installation and service configuration may still restart Apache or MySQL; schedule reruns in a maintenance window.
+Run `sudo bash install.sh` again after resolving a failure. The installer serializes its own runs, preserves existing Asterisk configuration files and existing databases. You are prompted for the desired administrator on each invocation. The installer skips rebuilding the pinned version when the required modules are already installed. It does not automatically replace independently installed Asterisk instances or different versions. Package installation and service configuration may still restart Apache or MySQL; schedule reruns in a maintenance window.
 
 The installer maintains state under `/var/lib/ivrs-installer/`. Do not remove that directory to force installation over an existing PBX.
 
 ## Security and validation notes
 
 - Use a dedicated server and maintain backups.
-- No shared or hard-coded database passwords are published.
+- No shared or hard-coded database passwords are published. Passwords are entered at startup.
 - Asterisk runs as an unprivileged system user; executable modules remain root-controlled.
 - Keep MySQL, Redis, management interfaces and SIP endpoints inaccessible to untrusted networks.
 - The pinned Asterisk release is not necessarily the latest security-patched release. Review upstream security advisories before exposing it or using it for production traffic.
