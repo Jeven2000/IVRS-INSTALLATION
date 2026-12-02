@@ -23,7 +23,7 @@ curl -fsSL https://raw.githubusercontent.com/Jeven2000/IVRS-INSTALLATION/main/in
 sudo bash install.sh
 ```
 
-The installer prompts for your MySQL administrator username and hidden password at startup, then continues automatically. Run from an interactive terminal; sudo may also request your operating-system password. Inspect the downloaded script before executing it with root privileges. For reproducible deployments, replace the branch name in the raw GitHub URL with a reviewed commit SHA.
+The installer prompts for your MySQL administrator username, hidden password and password confirmation at startup, then continues automatically. Run from an interactive terminal; sudo may also request your operating-system password. Inspect the downloaded script before executing it with root privileges. For reproducible deployments, replace the branch name in the raw GitHub URL with a reviewed commit SHA.
 
 ### Alternative: Git clone
 
@@ -56,7 +56,7 @@ Use a fresh server or a snapshot-backed test VM. The installer is not an in-plac
 | Apache HTTP Server | Ubuntu packages, enabled at boot |
 | MySQL | Ubuntu MySQL 8.4 series; administrator-only setup and Asia/Manila timezone |
 | PHP | Ubuntu default PHP (8.5 on 26.04), Apache module, CLI and common extensions |
-| phpMyAdmin | Noninteractive package installation; local-only web access |
+| phpMyAdmin | Noninteractive package installation; local and private LAN web access |
 | Redis | Redis server, CLI and PHP Redis extension |
 | FFmpeg / FFprobe / LAME | Audio encoding, decoding, analysis and resampling |
 | SoX / libsox-fmt-all | Audio formats, processing and sample-rate conversion |
@@ -81,25 +81,26 @@ The installer first collects MySQL administrator credentials before installing p
 4. Configure the server timezone and persistent MySQL offset of +08:00.
 5. Configure only the chosen MySQL administrator; no application database or user is created.
 6. Download Asterisk 20.19.0 and its published SHA-256 checksum from the official archive.
-7. Build Asterisk with bundled PJSIP and noninteractive Menuselect options.
+7. Build Asterisk with bundled PJSIP and noninteractive Menuselect options; reuse a complete existing pinned source build. Install the vendor Opus transcoder separately from its pinned Asterisk 20 amd64 archive.
 8. Configure the Asterisk system user, writable runtime directories and native systemd unit.
 9. Install the IVRS audio conversion utility and test 8 kHz WAV and 16 kHz signed-linear conversion.
 10. Start the services and verify Asterisk, Redis, PHP, MySQL, Apache, Docker and containerd.
 
-A successful run ends with an installation summary. Failures exit nonzero and report the log path.
+A successful run ends with an installation summary containing the detected server LAN IP, phpMyAdmin URL, database username and password, Asterisk version, and log location. The password is displayed only on the controlling terminal, not written to the installer log. Keep the terminal private. Failures exit nonzero and report the log path.
 
 ## MySQL administrator credentials
 
-At startup the installer asks only for your desired local MySQL administrator username and password:
+At startup the installer asks only for your desired local MySQL administrator username, password and password confirmation:
 
 ```text
 MySQL administrator username [root]:
 MySQL administrator password (hidden):
+Confirm MySQL administrator password:
 ```
 
 Press Enter for root or specify a custom administrative username. Enter your chosen password; input is hidden. The installer accepts nonempty passwords including special characters such as @ and does not impose its own minimum-length or character-composition rule. MySQL's own password policy remains in effect if configured. Use a strong, unique password.
 
-After these two inputs, the remaining installation is automatic.
+The installer repeats the credential entry when the username is invalid, the password is empty, or confirmation does not match. After valid credentials are confirmed, the remaining installation is automatic.
 
 - For root, the installer enables mysql_native_password on MySQL 8.4, updates root@localhost to use the entered password, preserves existing administrative privileges and reconnects with the new credentials. It does not unnecessarily re-grant global privileges to the built-in root account.
 - For a custom username, only the requested local administrator is created and granted global privileges with grant option. Existing root authentication is preserved. An existing custom account must authenticate with the supplied password before modification.
@@ -129,19 +130,23 @@ MySQL errors are reported by server error code without exposing the entered pass
 
 ## phpMyAdmin
 
-The web administration interface is installed at:
+Open the server LAN address from a workstation on a trusted private network. For example:
 
 ```text
-http://127.0.0.1/phpmyadmin/
+http://192.168.2.30/phpmyadmin/
 ```
 
-For remote administration, establish an SSH tunnel from your workstation:
+The actual detected LAN address is printed in the completion summary. The installer permits localhost and RFC1918 private IPv4 networks (10/8, 172.16/12, 192.168/16) and IPv6 unique-local addresses. It automatically replaces the earlier installer-managed local-only Apache rule and tests the login page over HTTP before declaring success. A successful HTTP check verifies the page responds, not browser login or remote firewall reachability.
+
+Log in using the MySQL administrator credentials entered at installation. No additional phpMyAdmin control database is created. HTTP is unencrypted: use a trusted isolated test LAN only, and configure HTTPS or use an SSH tunnel before entering administrator credentials over an untrusted network. Do not expose phpMyAdmin to the internet or through a public reverse proxy. Firewall rules are not changed automatically.
+
+For encrypted access using SSH:
 
 ```bash
 ssh -L 8080:127.0.0.1:80 your-user@your-server
 ```
 
-Open `http://127.0.0.1:8080/phpmyadmin/` in your workstation browser and sign in using your selected MySQL administrator (or a restricted account you create later). Keep phpMyAdmin restricted to local connections; do not publish it through a reverse proxy or tunnel accessible to untrusted clients. Its optional internal control database is not installed.
+Then open `http://127.0.0.1:8080/phpmyadmin/` on the workstation.
 
 ## Asterisk management
 
@@ -193,11 +198,11 @@ The installed version should report Asterisk 20.19.0.
 | Legacy chan_sip UDP | 127.0.0.1:5062 |
 | RTP | 10000–20000 UDP (configured range; no firewall rule added) |
 | HTTP / WebSocket / AMI / ARI | Disabled initially |
-| phpMyAdmin | Local access only |
+| phpMyAdmin | Localhost and private LAN addresses |
 
 The separate SIP ports prevent binding conflicts. Configure your actual SIP endpoints, provider trunks, TLS certificates, NAT, firewall rules, dialplan and WebRTC transports before accepting live calls. The installer does not open SIP/RTP ports on the firewall or enable external calling.
 
-The vendor Opus binary is required for this amd64 build; if it cannot be downloaded or loaded, the installer fails instead of reporting a successful installation. VP8 is a native passthrough media capability, not a module named codec_vp8. WebRTC media support does not by itself configure a WebRTC endpoint.
+The installer downloads the official Digium Asterisk 20 amd64 Opus 1.3.0 archive separately, verifies its pinned SHA-512 checksum, and installs the module and XML documentation. If only Opus is missing, a complete existing Asterisk 20.19.0 source build is reused without recompiling. If the vendor module cannot be downloaded or loaded, installation fails instead of falsely reporting success. The vendor codec remains subject to its license and periodically attempts to report anonymous usage statistics as described in the vendor README. VP8 is a native passthrough media capability, not a module named codec_vp8. WebRTC media support does not by itself configure a WebRTC endpoint.
 
 ## SSH access
 
@@ -344,7 +349,7 @@ sudo journalctl -u apache2 -n 100 --no-pager
 | Source checksum fails | Check the official archive; never bypass checksum verification |
 | Opus module missing | Check upstream codec availability and amd64 binary compatibility |
 | MySQL socket login fails | Check the MySQL service and existing root authentication; do not reset credentials blindly |
-| phpMyAdmin returns 403 | Access via the local SSH tunnel, not the server's public address |
+| phpMyAdmin returns 403 | Rerun the latest installer to replace the earlier local-only restriction; use the detected private LAN IP |
 | SIP registration fails remotely | Default transports are loopback-only; review authorized network, SIP and firewall configuration |
 | Asterisk CLI cannot connect | Check service status and runtime directory permissions |
 
@@ -354,7 +359,7 @@ For an exact fresh-install test, restore a VM snapshot taken immediately after i
 
 ## Rerunning the installer
 
-Run `sudo bash install.sh` again after resolving a failure. The installer serializes its own runs, preserves existing Asterisk configuration files and existing databases. You are prompted for the desired administrator on each invocation. The installer skips rebuilding the pinned version when the required modules are already installed. It does not automatically replace independently installed Asterisk instances or different versions. Package installation and service configuration may still restart Apache or MySQL; schedule reruns in a maintenance window.
+Run `sudo bash install.sh` again after resolving a failure. The installer serializes its own runs, preserves existing Asterisk configuration files and existing databases. You are prompted for the desired administrator on each invocation. The installer skips rebuilding the pinned version when its required source-built modules are already installed, and repairs a missing vendor Opus module separately. It does not automatically replace independently installed Asterisk instances or different versions. Package installation and service configuration may still restart Apache or MySQL; schedule reruns in a maintenance window.
 
 The installer maintains state under `/var/lib/ivrs-installer/`. Do not remove that directory to force installation over an existing PBX.
 
@@ -373,6 +378,9 @@ The installer maintains state under `/var/lib/ivrs-installer/`. Do not remove th
 - [Ubuntu 26.04 package archive](https://packages.ubuntu.com/resolute/)
 - [Asterisk 20.19.0 release](https://github.com/asterisk/asterisk/releases/tag/20.19.0)
 - [Asterisk source installation documentation](https://docs.asterisk.org/Getting-Started/Installing-Asterisk/Installing-Asterisk-From-Source/)
+- [Official Opus codec archive](https://downloads.digium.com/pub/telephony/codec_opus/asterisk-20.0/x86-64/)
+- [Vendor Opus installation notes and usage tracking](https://downloads.digium.com/pub/telephony/codec_opus/asterisk-20.0/x86-64/README)
+- [Published Opus archive SHA-512 manifest](https://gitlab.com/liguros/liguros-repo/-/blob/develop/net-misc/asterisk-opus/Manifest)
 - [Asterisk audio and video capabilities](https://docs.asterisk.org/Operation/Asterisk-Audio-and-Video-Capabilities/)
 - [MySQL 8.4 authentication documentation](https://dev.mysql.com/doc/refman/8.4/en/native-pluggable-authentication.html)
 
