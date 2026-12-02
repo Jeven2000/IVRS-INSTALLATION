@@ -227,12 +227,25 @@ mysql --defaults-extra-file="$CREDS" -Nse 'SELECT DATABASE();' | grep -Fx ivrs
 # This does not configure phpMyAdmin's optional advanced-feature control database.
 
 step "Building Asterisk $VERSION"
-if [[ ! -f $STATE/asterisk-installed || ! -x $AST ]]; then
+rebuild=0
+if [[ ! -f $STATE/asterisk-installed || ! -x $AST ]]; then rebuild=1; fi
+for module in chan_sip chan_pjsip res_pjsip res_rtp_asterisk res_srtp format_mp3 codec_opus codec_resample format_wav format_wav_gsm format_sln format_pcm format_gsm format_ogg_vorbis; do
+    [[ -s /usr/lib/asterisk/modules/$module.so ]] || rebuild=1
+done
+if [[ $rebuild == 1 ]]; then
     WORK=$(mktemp -d /usr/src/ivrs-asterisk.XXXXXXXX)
     cd "$WORK"
     archive="asterisk-$VERSION.tar.gz"
-    curl --fail --show-error --location --retry 4 -o "$archive" "$BASE/$archive"
-    curl --fail --show-error --location --retry 4 -o "asterisk-$VERSION.sha256" "$BASE/asterisk-$VERSION.sha256"
+    # Upstream may move a release between the active and historical archives.
+    downloaded=0
+    for mirror in "$BASE" https://downloads.asterisk.org/pub/telephony/asterisk/releases; do
+        if curl --fail --show-error --location --retry 4 -o "$archive" "$mirror/$archive" &&
+            curl --fail --show-error --location --retry 4 -o "asterisk-$VERSION.sha256" "$mirror/asterisk-$VERSION.sha256"; then
+            downloaded=1
+            break
+        fi
+    done
+    [[ $downloaded == 1 ]] || die 'Unable to download the pinned source archive and its checksum.'
     sha256sum --check --strict "asterisk-$VERSION.sha256"
     tar -xzf "$archive"
     cd "asterisk-$VERSION"
@@ -255,7 +268,7 @@ if [[ ! -f $STATE/asterisk-installed || ! -x $AST ]]; then
     make -j"$jobs"
     make install
     ldconfig
-    for module in chan_sip chan_pjsip res_pjsip res_rtp_asterisk res_srtp format_mp3 codec_opus codec_resample format_wav format_sln format_pcm format_gsm format_ogg_vorbis; do
+    for module in chan_sip chan_pjsip res_pjsip res_rtp_asterisk res_srtp format_mp3 codec_opus codec_resample format_wav format_wav_gsm format_sln format_pcm format_gsm format_ogg_vorbis; do
         [[ -s /usr/lib/asterisk/modules/$module.so ]] || die "Required module missing: $module"
     done
     [[ $("$AST" -V) == "Asterisk $VERSION" ]] || die 'Unexpected Asterisk binary version.'
@@ -380,6 +393,7 @@ EOF
 fi
 systemctl daemon-reload
 systemctl enable --now asterisk
+if [[ $rebuild == 1 ]]; then systemctl restart asterisk; fi
 
 step 'Installing IVRS audio conversion utility'
 install -d -m 0755 /usr/local/bin
@@ -443,7 +457,7 @@ for attempt in $(seq 1 60); do
     sleep 2
 done
 [[ $ready == 1 ]] || { journalctl -u asterisk -n 60 --no-pager; die 'Asterisk did not become ready.'; }
-for module in chan_sip chan_pjsip res_pjsip res_rtp_asterisk res_srtp format_mp3 codec_opus codec_resample format_wav format_sln format_pcm format_gsm format_ogg_vorbis; do
+for module in chan_sip chan_pjsip res_pjsip res_rtp_asterisk res_srtp format_mp3 codec_opus codec_resample format_wav format_wav_gsm format_sln format_pcm format_gsm format_ogg_vorbis; do
     "$AST" -rx "module show like $module.so" | awk -v m="$module.so" '$1==m && /Running/ {found=1} END {exit !found}' || die "Module not running: $module"
 done
 "$AST" -rx 'core show codecs video' | grep -i 'vp8' || die 'VP8 passthrough codec unavailable.'
