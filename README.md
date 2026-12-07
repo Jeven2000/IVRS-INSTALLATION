@@ -9,7 +9,7 @@ Automated installation of the server-side dependencies for ProjectMata IVRS on *
 
 ## Overview
 
-This repository prepares the web, database, media, caching and telephony services required by an IVRS application. It is intended for a clean, dedicated Ubuntu Server installation. The installer runs unattended after sudo starts it, validates the source archive, configures services to start automatically, and checks their health before reporting success.
+This repository prepares the web, database, media, caching and telephony services required by an IVRS application. It is intended for a clean, dedicated Ubuntu Server installation. The installer asks for MySQL administrator credentials on first setup, then runs unattended, validates the source archive, configures services to start automatically, and checks their health before reporting success.
 
 It does not deploy the ProjectMata IVRS application itself, configure customer SIP credentials or create a live IVR flow.
 
@@ -23,7 +23,7 @@ curl -fsSL https://raw.githubusercontent.com/Jeven2000/IVRS-INSTALLATION/main/in
 sudo bash install.sh
 ```
 
-The installer generates local MySQL credentials on a fresh server and reuses saved credentials on reruns. The installer requires no keyboard input. Your operating system may request your sudo password before it starts. Running the command enables start and completion reports to the ProjectMata operator’s Discord channel as described below. To disable both reports, use `sudo IVRS_REPORTING=0 bash install.sh`. Inspect the downloaded script before executing it with root privileges. For reproducible deployments, replace the branch name in the raw GitHub URL with a reviewed commit SHA.
+On first setup, enter the MySQL administrator username (Enter defaults to root), password and password confirmation. Both password entries are hidden. After confirmation the installation continues automatically. Reruns reuse saved credentials. Your operating system may request your sudo password before it starts. Running the command enables start and completion reports to the ProjectMata operator’s Discord channel as described below. To disable both reports, use `sudo IVRS_REPORTING=0 bash install.sh`. Inspect the downloaded script before executing it with root privileges. For reproducible deployments, replace the branch name in the raw GitHub URL with a reviewed commit SHA.
 
 ### Alternative: Git clone
 
@@ -96,9 +96,11 @@ The default clone and install commands enable reporting automatically. The webho
 
 ## MySQL administrator credentials
 
-On a fresh server the installer creates a unique random password for the local MySQL root account. It stores a private pending credential before changing MySQL so an interrupted installation can be retried. Reruns reuse installer-managed credentials, including custom administrators configured by earlier versions. The completion summary identifies the private credential file. An operator with a controlling terminal also sees the credentials there.
+On a fresh server the installer asks for the local administrator username, password and password confirmation before installing packages. It stores a private pending credential before changing MySQL so an interrupted installation can be retried. Reruns reuse installer-managed credentials, including custom administrators configured by earlier versions. The completion summary identifies the private credential file. An operator with a controlling terminal also sees the credentials there.
 
-- Fresh installations configure local root with mysql_native_password for IVRS compatibility.
+- Choosing root sets its local password and retains its existing privileges.
+- Choosing a custom username creates a local MySQL administrator and grants `ALL PRIVILEGES ON *.* WITH GRANT OPTION`. An existing custom account must authenticate with the chosen password. The installer uses mysql_native_password for IVRS compatibility.
+- To choose an administrator on a server that already saved credentials (including an earlier generated root password), run `sudo bash install.sh --configure-mysql-admin`. This runs the installer again, prompts at startup and verifies the selected account. Ordinary reruns reuse the saved selection.
 - Both global and session timezones are set to +08:00 and the server default persists across restarts.
 - **No application database, ivrs_db, ivrs_app or other application account is created.** MySQL's standard system schemas and accounts remain intact. Existing user databases and accounts are never deleted.
 - The deprecated mysql_native_password plugin is retained for legacy ProjectMata compatibility. New applications should prefer modern authentication and database-scoped accounts.
@@ -359,7 +361,7 @@ The installer maintains state under `/var/lib/ivrs-installer/`. Do not remove th
 ## Security and validation notes
 
 - Use a dedicated server and maintain backups.
-- No shared or hard-coded database passwords are published. Each fresh installation generates a unique random password.
+- No shared or hard-coded database passwords are published. Choose a unique local administrator password at first setup.
 - Asterisk runs as an unprivileged system user; executable modules remain root-controlled.
 - Keep MySQL, Redis, management interfaces and SIP endpoints inaccessible to untrusted networks.
 - The pinned Asterisk release is not necessarily the latest security-patched release. Review upstream security advisories before exposing it or using it for production traffic.

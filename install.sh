@@ -21,6 +21,12 @@ APT=(apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confo
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 step() { printf '\n[%s] %s\n' "$(date -Is)" "$*"; }
 [[ $EUID -eq 0 ]] || die 'Run using sudo bash install.sh.'
+configure_admin=0
+case "$#:${1:-}" in
+    0:) ;;
+    1:--configure-mysql-admin) configure_admin=1 ;;
+    *) die 'Usage: sudo bash install.sh [--configure-mysql-admin]' ;;
+esac
 source /etc/os-release
 # /etc/os-release defines VERSION; keep the PBX release independent.
 readonly ASTERISK_VERSION=20.19.0
@@ -79,24 +85,48 @@ private_client_file() {
     [[ -f $1 && ! -L $1 && $(stat -c '%u:%a' "$1") =~ ^0:(400|600)$ ]]
 }
 saved_admin=
-for file in "$ADMIN_CREDS" "$ADMIN_PENDING" "$ROOT_CREDS"; do
+for file in "$ADMIN_PENDING" "$ADMIN_CREDS" "$ROOT_CREDS"; do
     if [[ -e $file || -L $file ]]; then
         private_client_file "$file" || die "Expected a private root-owned credential file at $file."
         saved_admin=$file
         break
     fi
 done
-if [[ -z $saved_admin ]]; then
-    # The fixed prefix satisfies common password complexity policies.
-    admin_password="Aa1!$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
-    [[ ${#admin_password} == 68 ]] || die 'Unable to generate MySQL credentials.'
+if [[ -z $saved_admin || $configure_admin == 1 ]]; then
+    ( : <> /dev/tty ) 2>/dev/null || die 'Run from a terminal to choose the MySQL administrator.'
+    printf '\nProjectMata IVRS installer - MySQL administrator setup\n'
+    while true; do
+        printf 'MySQL administrator username [root]: ' > /dev/tty
+        IFS= read -r admin_user < /dev/tty || die 'Unable to read username.'
+        admin_user=${admin_user:-root}
+        if [[ $admin_user =~ ^[A-Za-z_][A-Za-z0-9_]{0,31}$ && $admin_user != mysql_* && $admin_user != debian_sys_maint ]]; then
+            break
+        fi
+        printf 'Invalid or reserved MySQL username. Try again.\n' > /dev/tty
+    done
+    while true; do
+        printf 'MySQL administrator password (hidden): ' > /dev/tty
+        IFS= read -rs admin_password < /dev/tty || die 'Unable to read password.'
+        printf '\nConfirm MySQL administrator password: ' > /dev/tty
+        IFS= read -rs password_confirm < /dev/tty || die 'Unable to confirm password.'
+        printf '\n' > /dev/tty
+        if [[ -n $admin_password && $admin_password == "$password_confirm" ]]; then
+            unset password_confirm
+            break
+        fi
+        printf 'Passwords must be nonempty and match. Try again.\n' > /dev/tty
+    done
+    printf 'Credentials confirmed. Starting automatic installation.\n'
     temporary_client=$(mktemp "$STATE/mysql-admin.XXXXXXXX")
-    printf '[client]\nuser=root\npassword="%s"\nprotocol=socket\n' "$admin_password" > "$temporary_client"
+    cnf_password=${admin_password//\\/\\\\}
+    cnf_password=${cnf_password//\"/\\\"}
+    printf '[client]\nuser=%s\npassword="%s"\nprotocol=socket\n' "$admin_user" "$cnf_password" > "$temporary_client"
+    unset cnf_password
     mv -T "$temporary_client" "$ADMIN_PENDING"
     saved_admin=$ADMIN_PENDING
 fi
 admin_user=$(sed -n 's/^user=//p' "$saved_admin")
-[[ $admin_user =~ ^[A-Za-z_][A-Za-z0-9_]{0,31}$ ]] || die 'Invalid username in saved MySQL client file.'
+[[ $admin_user =~ ^[A-Za-z_][A-Za-z0-9_]{0,31}$ && $admin_user != mysql_* && $admin_user != debian_sys_maint ]] || die 'Invalid username in saved MySQL client file.'
 
 # Repair only installer-managed MySQL configuration files from previous failed runs,
 # before apt can restart MySQL during a package operation.
@@ -249,7 +279,7 @@ systemctl restart mysql
 MYSQL_ROOT=(mysql --no-defaults --protocol=socket -uroot)
 if ! "${MYSQL_ROOT[@]}" -Nse 'SELECT 1;' >/dev/null 2>&1; then
     authenticated=0
-    for saved in "$ROOT_CREDS" "$saved_admin"; do
+    for saved in "$ROOT_CREDS" "$ADMIN_CREDS" "$saved_admin"; do
         if [[ -f $saved && ! -L $saved && $(stat -c %u "$saved") == 0 && $(stat -c %a "$saved") =~ ^(400|600)$ ]] &&
             mysql --defaults-file="$saved" -Nse 'SELECT 1;' >/dev/null 2>&1; then
             MYSQL_ROOT=(mysql --defaults-file="$saved")
@@ -279,16 +309,46 @@ apply_account_sql() {
         die 'MySQL account configuration failed. The error code above identifies the server-side failure.'
     fi
 }
-if ! mysql --defaults-file="$saved_admin" -Nse 'SELECT 1;' >/dev/null 2>&1 ||
-    { [[ $saved_admin == "$ADMIN_PENDING" ]] &&
-      [[ $(mysql_root -Nse "SELECT plugin FROM mysql.user WHERE User='root' AND Host='localhost';") != mysql_native_password ]]; }; then
-    # Only a credential generated for an unfinished first run may initialize root.
-    [[ $saved_admin == "$ADMIN_PENDING" && $admin_user == root ]] || die 'Saved MySQL credentials did not authenticate.'
-    admin_password=$(sed -n 's/^password="\(Aa1![0-9a-f]\{64\}\)"$/\1/p' "$ADMIN_PENDING")
-    [[ -n $admin_password ]] || die 'Invalid installer-generated credential.'
-    apply_account_sql <<SQL
-ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '$admin_password';
+client_password() {
+    local encoded
+    encoded=$(sed -n 's/^password="\(.*\)"$/\1/p' "$1")
+    encoded=${encoded//\\\"/\"}
+    printf '%s' "${encoded//\\\\/\\}"
+}
+if [[ $saved_admin == "$ADMIN_PENDING" ]]; then
+    admin_password=$(client_password "$ADMIN_PENDING")
+    [[ -n $admin_password ]] || die 'Missing password in pending MySQL client file.'
+    sql_password=${admin_password//\'/\'\'}
+    if [[ $admin_user == root ]]; then
+        # Skip a redundant ALTER if the selected password already works with native auth.
+        if ! mysql --defaults-file="$ADMIN_PENDING" -Nse 'SELECT 1;' >/dev/null 2>&1 ||
+            [[ $(mysql_root -Nse "SELECT plugin FROM mysql.user WHERE User='root' AND Host='localhost';") != mysql_native_password ]]; then
+            apply_account_sql <<SQL
+SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';
+ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '$sql_password';
 SQL
+        fi
+    else
+        # Only the administrator explicitly requested by the operator is created.
+        exists=$(mysql_root -Nse "SELECT COUNT(*) FROM mysql.user WHERE User='$admin_user' AND Host='localhost';")
+        if [[ $exists == 0 ]]; then
+            apply_account_sql <<SQL
+SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';
+CREATE USER '$admin_user'@'localhost' IDENTIFIED WITH mysql_native_password BY '$sql_password';
+SQL
+        else
+            mysql --defaults-file="$ADMIN_PENDING" -Nse 'SELECT 1;' >/dev/null 2>&1 ||
+                die 'The requested administrator already exists and the supplied password does not authenticate.'
+            if [[ $(mysql_root -Nse "SELECT plugin FROM mysql.user WHERE User='$admin_user' AND Host='localhost';") != mysql_native_password ]]; then
+                apply_account_sql <<SQL
+SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';
+ALTER USER '$admin_user'@'localhost' IDENTIFIED WITH mysql_native_password BY '$sql_password';
+SQL
+            fi
+        fi
+        mysql_root -e "GRANT ALL PRIVILEGES ON *.* TO '$admin_user'@'localhost' WITH GRANT OPTION;"
+    fi
+    unset sql_password
 fi
 unset admin_password
 mysql --defaults-file="$saved_admin" -Nse 'SELECT 1;' | grep -Fx 1
@@ -623,6 +683,6 @@ printf '\nIVRS dependency installation complete.\nLog: %s\nAsterisk CLI: sudo as
 if ( : > /dev/tty ) 2>/dev/null; then
     {
         printf 'MySQL username: %s\n' "$admin_user"
-        sed -n 's/^password="\(.*\)"$/MySQL password: \1/p' "$ADMIN_CREDS"
+        printf 'MySQL password: %s\n' "$(client_password "$ADMIN_CREDS")"
     } > /dev/tty
 fi
