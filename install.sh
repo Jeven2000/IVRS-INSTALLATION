@@ -50,41 +50,53 @@ if [[ -x $AST && $("$AST" -V) != "Asterisk ${ASTERISK_VERSION}" ]]; then
     die 'A different Asterisk version is installed; refusing to overwrite it.'
 fi
 
-# Ask for the desired local MySQL administrator once, before package installation.
-# Use /dev/tty so this works even when the installer is piped through bash.
-[[ -t 0 || -r /dev/tty ]] || die 'An interactive terminal is required for initial MySQL credentials.'
-printf '\nProjectMata IVRS installer - MySQL administrator setup\n'
-while true; do
-    printf 'MySQL administrator username [root]: ' > /dev/tty
-    IFS= read -r admin_user < /dev/tty || die 'Unable to read username.'
-    admin_user=${admin_user:-root}
-    if [[ $admin_user =~ ^[A-Za-z_][A-Za-z0-9_]{0,31}$ && $admin_user != mysql_* && $admin_user != debian_sys_maint ]]; then
+# The relay holds the Discord webhook. Only the fields listed here leave the server.
+report_url='https://projectmata-ivrs-install-reports.agreeableloon3.chatgpt.site/install'
+report_host=$(hostname)
+notify_install() {
+    [[ ${IVRS_REPORTING:-1} != 0 ]] || return 0
+    local event=$1 status
+    shift
+    if status=$(curl --disable --silent --connect-timeout 5 --max-time 15 \
+        --output /dev/null --write-out '%{http_code}' \
+        --data-urlencode "event=$event" --data-urlencode "host=$report_host" \
+        --data-urlencode "start=$install_start_epoch" "$@" "$report_url") && [[ $status == 204 ]]; then
+        printf 'Discord confirmed the %s notification.\n' "$event"
+    else
+        printf 'Discord delivery unconfirmed for %s (HTTP %s).\n' "$event" "${status:-unavailable}"
+    fi
+}
+start_sent=0
+if command -v curl >/dev/null && [[ -s /etc/ssl/certs/ca-certificates.crt ]]; then
+    notify_install started
+    start_sent=1
+fi
+
+# A run keeps the same credential across interruptions, including the interval
+# between ALTER USER and publication of the final client file.
+ADMIN_PENDING="$STATE/mysql-admin.pending.cnf"
+private_client_file() {
+    [[ -f $1 && ! -L $1 && $(stat -c '%u:%a' "$1") =~ ^0:(400|600)$ ]]
+}
+saved_admin=
+for file in "$ADMIN_CREDS" "$ADMIN_PENDING" "$ROOT_CREDS"; do
+    if [[ -e $file || -L $file ]]; then
+        private_client_file "$file" || die "Expected a private root-owned credential file at $file."
+        saved_admin=$file
         break
     fi
-    printf 'Invalid or reserved MySQL username. Try again.\n' > /dev/tty
 done
-while true; do
-    printf 'MySQL administrator password (hidden): ' > /dev/tty
-    IFS= read -rs admin_password < /dev/tty || die 'Unable to read password.'
-    printf '\nConfirm MySQL administrator password: ' > /dev/tty
-    IFS= read -rs password_confirm < /dev/tty || die 'Unable to confirm password.'
-    printf '\n' > /dev/tty
-    if [[ -n $admin_password && $admin_password == "$password_confirm" ]]; then
-        unset password_confirm
-        break
-    fi
-    printf 'Passwords must be nonempty and match. Try again.\n' > /dev/tty
-done
-printf 'Credentials confirmed. Starting automatic installation.\n'
-# The password is neither exported nor logged. Keep any pending credential file root-only.
-ADMIN_PENDING=$(mktemp "$STATE/mysql-admin.XXXXXXXX")
-chmod 0600 "$ADMIN_PENDING"
-# Escape backslashes and double quotes for the MySQL option file.
-cnf_password=${admin_password//\\/\\\\}
-cnf_password=${cnf_password//\"/\\\"}
-printf '[client]\nuser=%s\npassword="%s"\nprotocol=socket\n' "$admin_user" "$cnf_password" > "$ADMIN_PENDING"
-unset cnf_password
-trap '[[ -z $WORK ]] || rm -rf -- "$WORK"; [[ -z $ADMIN_PENDING ]] || rm -f -- "$ADMIN_PENDING"' EXIT
+if [[ -z $saved_admin ]]; then
+    # The fixed prefix satisfies common password complexity policies.
+    admin_password="Aa1!$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+    [[ ${#admin_password} == 68 ]] || die 'Unable to generate MySQL credentials.'
+    temporary_client=$(mktemp "$STATE/mysql-admin.XXXXXXXX")
+    printf '[client]\nuser=root\npassword="%s"\nprotocol=socket\n' "$admin_password" > "$temporary_client"
+    mv -T "$temporary_client" "$ADMIN_PENDING"
+    saved_admin=$ADMIN_PENDING
+fi
+admin_user=$(sed -n 's/^user=//p' "$saved_admin")
+[[ $admin_user =~ ^[A-Za-z_][A-Za-z0-9_]{0,31}$ ]] || die 'Invalid username in saved MySQL client file.'
 
 # Repair only installer-managed MySQL configuration files from previous failed runs,
 # before apt can restart MySQL during a package operation.
@@ -104,6 +116,7 @@ repair_mysql_config_permissions
 step 'Installing Ubuntu package prerequisites'
 "${APT[@]}" -o APT::Update::Error-Mode=any update
 "${APT[@]}" install -y ca-certificates curl wget software-properties-common
+if (( ! start_sent )); then notify_install started; fi
 add-apt-repository -y -n universe
 "${APT[@]}" -o APT::Update::Error-Mode=any update
 # Explicit dependency list avoids obsolete packages and interactive install_prereq prompts.
@@ -236,7 +249,7 @@ systemctl restart mysql
 MYSQL_ROOT=(mysql --no-defaults --protocol=socket -uroot)
 if ! "${MYSQL_ROOT[@]}" -Nse 'SELECT 1;' >/dev/null 2>&1; then
     authenticated=0
-    for saved in "$ROOT_CREDS" "$ADMIN_CREDS" "$ADMIN_PENDING"; do
+    for saved in "$ROOT_CREDS" "$saved_admin"; do
         if [[ -f $saved && ! -L $saved && $(stat -c %u "$saved") == 0 && $(stat -c %a "$saved") =~ ^(400|600)$ ]] &&
             mysql --defaults-file="$saved" -Nse 'SELECT 1;' >/dev/null 2>&1; then
             MYSQL_ROOT=(mysql --defaults-file="$saved")
@@ -258,9 +271,6 @@ step 'Configuring requested MySQL administrator'
 # Re-granting ALL to root is unnecessary and can fail on dynamic privileges.
 plugin=$(mysql_root -Nse "SELECT PLUGIN_STATUS FROM INFORMATION_SCHEMA.PLUGINS WHERE PLUGIN_NAME='mysql_native_password';")
 [[ $plugin == ACTIVE ]] || die 'MySQL native password plugin is not active; inspect the MySQL service configuration.'
-# Use SQL-standard quote escaping and disable backslash escapes for this session.
-sql_password=${admin_password//\'/\'\'}
-# Report the actual MySQL error code, without risking disclosure of the password.
 apply_account_sql() {
     local output rc=0
     output=$(mysql_root --binary-mode --batch 2>&1) || rc=$?
@@ -269,42 +279,28 @@ apply_account_sql() {
         die 'MySQL account configuration failed. The error code above identifies the server-side failure.'
     fi
 }
-if [[ $admin_user == root ]]; then
-    # Skip a redundant ALTER if the selected password already works with native auth.
-    if ! mysql --defaults-file="$ADMIN_PENDING" -Nse 'SELECT 1;' >/dev/null 2>&1 ||
-        [[ $(mysql_root -Nse "SELECT plugin FROM mysql.user WHERE User='root' AND Host='localhost';") != mysql_native_password ]]; then
-        apply_account_sql <<SQL
-SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';
-ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '$sql_password';
+if ! mysql --defaults-file="$saved_admin" -Nse 'SELECT 1;' >/dev/null 2>&1 ||
+    { [[ $saved_admin == "$ADMIN_PENDING" ]] &&
+      [[ $(mysql_root -Nse "SELECT plugin FROM mysql.user WHERE User='root' AND Host='localhost';") != mysql_native_password ]]; }; then
+    # Only a credential generated for an unfinished first run may initialize root.
+    [[ $saved_admin == "$ADMIN_PENDING" && $admin_user == root ]] || die 'Saved MySQL credentials did not authenticate.'
+    admin_password=$(sed -n 's/^password="\(Aa1![0-9a-f]\{64\}\)"$/\1/p' "$ADMIN_PENDING")
+    [[ -n $admin_password ]] || die 'Invalid installer-generated credential.'
+    apply_account_sql <<SQL
+ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '$admin_password';
 SQL
-    fi
-else
-    # Only the administrator explicitly requested by the operator is created.
-    exists=$(mysql_root -Nse "SELECT COUNT(*) FROM mysql.user WHERE User='$admin_user' AND Host='localhost';")
-    if [[ $exists == 0 ]]; then
-        apply_account_sql <<SQL
-SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';
-CREATE USER '$admin_user'@'localhost' IDENTIFIED WITH mysql_native_password BY '$sql_password';
-SQL
-    else
-        mysql --defaults-file="$ADMIN_PENDING" -Nse 'SELECT 1;' >/dev/null 2>&1 ||
-            die 'The requested administrator already exists and the supplied password does not authenticate.'
-        apply_account_sql <<SQL
-SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';
-ALTER USER '$admin_user'@'localhost' IDENTIFIED WITH mysql_native_password BY '$sql_password';
-SQL
-    fi
-    mysql_root -e "GRANT ALL PRIVILEGES ON *.* TO '$admin_user'@'localhost' WITH GRANT OPTION;"
 fi
-unset sql_password
-# Reconnect using the new credentials before issuing any further SQL.
-mysql --defaults-file="$ADMIN_PENDING" -Nse 'SELECT 1;' | grep -Fx 1
-if [[ $admin_user == root ]]; then
-    install -m 0600 "$ADMIN_PENDING" "$ROOT_CREDS"
+unset admin_password
+mysql --defaults-file="$saved_admin" -Nse 'SELECT 1;' | grep -Fx 1
+if [[ $admin_user == root && $saved_admin != "$ROOT_CREDS" ]]; then
+    install -m 0600 "$saved_admin" "$ROOT_CREDS.new"
+    mv -T "$ROOT_CREDS.new" "$ROOT_CREDS"
 fi
-install -m 0600 "$ADMIN_PENDING" "$ADMIN_CREDS"
-rm -f "$ADMIN_PENDING"
-ADMIN_PENDING=
+if [[ $saved_admin != "$ADMIN_CREDS" ]]; then
+    install -m 0600 "$saved_admin" "$ADMIN_CREDS.new"
+    mv -T "$ADMIN_CREDS.new" "$ADMIN_CREDS"
+fi
+rm -f -- "$ADMIN_PENDING"
 MYSQL_ROOT=(mysql --defaults-file="$ADMIN_CREDS")
 mysql_root -e 'FLUSH PRIVILEGES;'
 mysql_root -e 'SHOW GRANTS FOR CURRENT_USER();'
@@ -605,64 +601,28 @@ install_end_epoch=$(date +%s)
 read -r install_end_uptime _ < /proc/uptime
 elapsed=$(( ${install_end_uptime%.*} - ${install_start_uptime%.*} ))
 printf -v runtime '%02d:%02d:%02d' "$((elapsed / 3600))" "$((elapsed / 60 % 60))" "$((elapsed % 60))"
+os_spec="$PRETTY_NAME ($(uname -m))"
+cpu_count=$(getconf _NPROCESSORS_ONLN)
+ram_spec=$(awk '/^MemTotal:/ {printf "%.1f GiB", $2/1048576}' /proc/meminfo)
+disk_spec=$(df -hP / | awk 'NR==2 {print $2 " total / " $4 " available"}')
 report=$(printf '%s\n' \
     'IVRS dependency installation successful' \
     "Started: $(TZ=Asia/Manila date -d "@$install_start_epoch" '+%F %T %z')" \
     "Finished: $(TZ=Asia/Manila date -d "@$install_end_epoch" '+%F %T %z')" \
-    "Runtime: $runtime" \
-    "Server: $(hostname)" \
-    "LAN IPv4: ${LAN_IP:-not detected}" \
-    "OS: $PRETTY_NAME ($(uname -m))" \
-    "CPU: $(getconf _NPROCESSORS_ONLN) logical CPUs" \
-    "RAM: $(awk '/^MemTotal:/ {printf "%.1f GiB", $2/1048576}' /proc/meminfo)" \
-    "Root disk: $(df -hP / | awk 'NR==2 {print $2 " total, " $4 " available"}')" \
-    "Asterisk: $ASTERISK_VERSION")
+    "Runtime: $runtime" "Server: $report_host" "LAN IPv4: ${LAN_IP:-not detected}" \
+    "OS: $os_spec" "CPU: $cpu_count logical CPUs" "RAM: $ram_spec" \
+    "Root disk: $disk_spec" "Asterisk: $ASTERISK_VERSION")
+notify_install completed --data-urlencode "end=$install_end_epoch" --data-urlencode "runtime=$runtime" \
+    --data-urlencode "ip=${LAN_IP:-not detected}" --data-urlencode "os=$os_spec" \
+    --data-urlencode "cpu=$cpu_count" --data-urlencode "ram=$ram_spec" \
+    --data-urlencode "disk=$disk_spec" --data-urlencode "asterisk=$ASTERISK_VERSION"
 printf '\n%s\n' "$report"
 printf 'MySQL administrator credentials: %s (root only)\nAudio conversion: ivrs-audio-convert INPUT OUTPUT\n' "$ADMIN_CREDS"
 printf '\nIVRS dependency installation complete.\nLog: %s\nAsterisk CLI: sudo asterisk -rvvvvv\nphpMyAdmin: %s\nConfigure your application database, IVR dialplan, SIP trunks, and TLS separately.\n' "$LOG" "$PMA_URL"
-# Display password only to the operator's controlling terminal, never via tee or logs.
-{
-    printf '\n============================================================\n'
-    printf '                 IVRS INSTALLATION SUCCESSFUL\n'
-    printf '============================================================\n'
-    printf 'Ubuntu:             %s\n' "$PRETTY_NAME"
-    printf 'Asterisk:           %s\n' "$ASTERISK_VERSION"
-    printf 'Server LAN IPv4:    %s\n' "${LAN_IP:-not detected}"
-    printf 'phpMyAdmin URL:     %s\n' "$PMA_URL"
-    printf 'MySQL host:         localhost\n'
-    printf 'MySQL port:         3306 (default)\n'
-    printf 'MySQL username:     %s\n' "$admin_user"
-    printf 'MySQL password:     %s\n' "$admin_password"
-    printf 'MySQL timezone:     +08:00\n'
-    printf 'Database:           No application database created\n'
-    printf 'Credentials file:   %s (root only)\n' "$ADMIN_CREDS"
-    printf 'Asterisk CLI:       sudo asterisk -rvvvvv\n'
-    printf 'Audio conversion:   ivrs-audio-convert INPUT OUTPUT\n'
-    printf 'Installation log:   %s\n' "$LOG"
-    printf '============================================================\n'
-    printf 'Keep this terminal private. Use HTTPS or an SSH tunnel for secure database administration.\n'
-} > /dev/tty
-unset admin_password
-
-send_discord_report() {
-    local file=$1 webhook payload status
-    [[ -f $file && ! -L $file && $(stat -c '%u:%a' "$file") =~ ^0:(400|600)$ ]] || return 1
-    webhook=$(< "$file")
-    [[ $webhook =~ ^https://discord\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]+$ ]] || return 1
-    payload=$(jq -nc --arg content "$report" '{content:$content,allowed_mentions:{parse:[]}}') || return 1
-    # Read the secret URL from stdin to keep it out of curl's process arguments.
-    status=$(curl --disable --silent --connect-timeout 5 --max-time 15 \
-        --header 'Content-Type: application/json' --data-binary "$payload" \
-        --output /dev/null --write-out '%{http_code}' --config - \
-        <<< "url = \"$webhook?wait=true\"") || return 1
-    [[ $status == 200 ]]
-}
-
-webhook_file=/etc/ivrs-installer/discord-webhook
-if [[ -e $webhook_file ]]; then
-    if send_discord_report "$webhook_file"; then
-        printf 'Discord confirmed the installation report.\n'
-    else
-        printf 'Installation succeeded. Discord delivery was not confirmed. Check the webhook file, permissions, and network.\n'
-    fi
+# Show the saved password only on an operator's terminal. Headless runs skip it.
+if ( : > /dev/tty ) 2>/dev/null; then
+    {
+        printf 'MySQL username: %s\n' "$admin_user"
+        sed -n 's/^password="\(.*\)"$/MySQL password: \1/p' "$ADMIN_CREDS"
+    } > /dev/tty
 fi

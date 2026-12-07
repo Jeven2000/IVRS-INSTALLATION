@@ -9,7 +9,7 @@ Automated installation of the server-side dependencies for ProjectMata IVRS on *
 
 ## Overview
 
-This repository prepares the web, database, media, caching and telephony services required by an IVRS application. It is intended for a clean, dedicated Ubuntu Server installation. After one initial MySQL credential prompt, the installer runs without further configuration dialogs or manual Asterisk Menuselect interaction, validates the source archive, configures services to start automatically, and checks their health before reporting success.
+This repository prepares the web, database, media, caching and telephony services required by an IVRS application. It is intended for a clean, dedicated Ubuntu Server installation. The installer runs unattended after sudo starts it, validates the source archive, configures services to start automatically, and checks their health before reporting success.
 
 It does not deploy the ProjectMata IVRS application itself, configure customer SIP credentials or create a live IVR flow.
 
@@ -23,7 +23,7 @@ curl -fsSL https://raw.githubusercontent.com/Jeven2000/IVRS-INSTALLATION/main/in
 sudo bash install.sh
 ```
 
-The installer prompts for your MySQL administrator username, hidden password and password confirmation at startup, then continues automatically. Run from an interactive terminal; sudo may also request your operating-system password. Inspect the downloaded script before executing it with root privileges. For reproducible deployments, replace the branch name in the raw GitHub URL with a reviewed commit SHA.
+The installer generates local MySQL credentials on a fresh server and reuses saved credentials on reruns. The installer requires no keyboard input. Your operating system may request your sudo password before it starts. Running the command enables start and completion reports to the ProjectMata operator’s Discord channel as described below. To disable both reports, use `sudo IVRS_REPORTING=0 bash install.sh`. Inspect the downloaded script before executing it with root privileges. For reproducible deployments, replace the branch name in the raw GitHub URL with a reviewed commit SHA.
 
 ### Alternative: Git clone
 
@@ -73,13 +73,13 @@ The operating-system package versions follow the configured Ubuntu repositories.
 
 ## Installation workflow
 
-The installer first collects MySQL administrator credentials before installing packages.
+The installer prepares local MySQL administrator credentials before installing packages.
 
 1. Check Ubuntu version, architecture, memory, storage, systemd and installation lock.
 2. Enable the Ubuntu Universe repository and install build and application dependencies.
 3. Install OpenSSH Server and Client, Apache, MySQL, PHP, phpMyAdmin, Redis, Docker, Compose, Buildx, FFmpeg, SoX, LAME, audio tools, Node.js and npm.
 4. Configure the server timezone and persistent MySQL offset of +08:00.
-5. Configure only the chosen MySQL administrator; no application database or user is created.
+5. Configure the local MySQL administrator; no application database or user is created.
 6. Download Asterisk 20.19.0 and its published SHA-256 checksum from the official archive.
 7. Build Asterisk with bundled PJSIP and noninteractive Menuselect options; reuse a complete existing pinned source build. Install the vendor Opus transcoder separately from its pinned Asterisk 20 amd64 archive.
 8. Configure the Asterisk system user, writable runtime directories and native systemd unit.
@@ -88,46 +88,28 @@ The installer first collects MySQL administrator credentials before installing p
 
 A successful run ends with an installation summary containing the detected server LAN IP, phpMyAdmin URL, database username and password, Asterisk version, and log location. The password is displayed only on the controlling terminal, not written to the installer log. Keep the terminal private. Failures exit nonzero and report the log path.
 
-### Discord success notification (optional)
+### Automatic Discord notifications
 
-To receive a message in a private Discord text channel, create a webhook for that channel in **Server Settings → Integrations**. On each Ubuntu server that should report to you, run these commands before starting the installer:
+The installer sends a start event with hostname and start time after preflight. If curl or the CA bundle is missing, the first event follows the automatic prerequisite installation. A second event follows the final service, module and phpMyAdmin checks. It includes hostname, start and finish times in Asia/Manila, runtime, LAN IPv4, OS, logical CPUs, RAM, root filesystem capacity and available space, and Asterisk version. The relay forwards these fields to the ProjectMata operator's Discord channel. Credentials and log contents stay on the machine.
 
-```bash
-sudo install -d -m 0700 /etc/ivrs-installer
-sudo bash -c 'umask 077; read -rsp "Paste Discord webhook URL: " url && printf "\n" && printf "%s\n" "$url" > /etc/ivrs-installer/discord-webhook && chmod 0600 /etc/ivrs-installer/discord-webhook'
-```
-
-Paste the URL at the hidden prompt and press Enter. Keep the URL out of GitHub. Each successful installation or rerun prints a report with start and finish times in Asia/Manila, elapsed time, hostname, LAN IPv4, OS, logical CPU count, RAM, root disk capacity and available space, and Asterisk version. Configured servers post that report after all installer checks pass. Database credentials and logs stay on the machine. If Discord delivery cannot be confirmed, the installer records a warning and preserves the successful installation result.
+The default clone and install commands enable reporting automatically. The webhook secret is held by the hosted relay. A delivery failure records a warning and allows installation to continue. A failed installation never sends a success event.
 
 ## MySQL administrator credentials
 
-At startup the installer asks only for your desired local MySQL administrator username, password and password confirmation:
+On a fresh server the installer creates a unique random password for the local MySQL root account. It stores a private pending credential before changing MySQL so an interrupted installation can be retried. Reruns reuse installer-managed credentials, including custom administrators configured by earlier versions. The completion summary identifies the private credential file. An operator with a controlling terminal also sees the credentials there.
 
-```text
-MySQL administrator username [root]:
-MySQL administrator password (hidden):
-Confirm MySQL administrator password:
-```
-
-Press Enter for root or specify a custom administrative username. Enter your chosen password; input is hidden. The installer accepts nonempty passwords including special characters such as @ and does not impose its own minimum-length or character-composition rule. MySQL's own password policy remains in effect if configured. Use a strong, unique password.
-
-The installer repeats the credential entry when the username is invalid, the password is empty, or confirmation does not match. After valid credentials are confirmed, the remaining installation is automatic.
-
-- For root, the installer enables mysql_native_password on MySQL 8.4, updates root@localhost to use the entered password, preserves existing administrative privileges and reconnects with the new credentials. It does not unnecessarily re-grant global privileges to the built-in root account.
-- For a custom username, only the requested local administrator is created and granted global privileges with grant option. Existing root authentication is preserved. An existing custom account must authenticate with the supplied password before modification.
+- Fresh installations configure local root with mysql_native_password for IVRS compatibility.
 - Both global and session timezones are set to +08:00 and the server default persists across restarts.
 - **No application database, ivrs_db, ivrs_app or other application account is created.** MySQL's standard system schemas and accounts remain intact. Existing user databases and accounts are never deleted.
 - The deprecated mysql_native_password plugin is retained for legacy ProjectMata compatibility. New applications should prefer modern authentication and database-scoped accounts.
 
-Log in with the username entered during installation:
+Use the saved administrator client configuration:
 
 ```bash
-mysql -u root -p
-# For another username, substitute that username for root.
 sudo mysql --defaults-file=/root/ivrs-mysql-admin.cnf
 ```
 
-The administrator client configuration is root-owned and mode 0600. On reruns, the installer tries local socket authentication, saved administrator credentials and the newly entered credentials. Keep these files private. If the previous release changed the root password before reporting an error, enter that same password on the rerun. The installer does not reset an unknown existing administrator password or bypass MySQL authentication.
+The administrator client configuration is root-owned and mode 0600. If an existing installation uses unknown credentials and has no usable saved administrator file or local socket access, authentication must be restored before retrying.
 
 Verify timezone and authentication:
 
@@ -149,7 +131,7 @@ http://192.168.2.30/phpmyadmin/
 
 The actual detected LAN address is printed in the completion summary. The installer permits localhost and RFC1918 private IPv4 networks (10/8, 172.16/12, 192.168/16) and IPv6 unique-local addresses. It automatically replaces the earlier installer-managed local-only Apache rule and tests the login page over HTTP before declaring success. A successful HTTP check verifies the page responds, not browser login or remote firewall reachability.
 
-Log in using the MySQL administrator credentials entered at installation. No additional phpMyAdmin control database is created. HTTP is unencrypted: use a trusted isolated test LAN only, and configure HTTPS or use an SSH tunnel before entering administrator credentials over an untrusted network. Do not expose phpMyAdmin to the internet or through a public reverse proxy. Firewall rules are not changed automatically.
+Log in using the MySQL administrator credentials in /root/ivrs-mysql-admin.cnf. No additional phpMyAdmin control database is created. HTTP is unencrypted: use a trusted isolated test LAN only, and configure HTTPS or use an SSH tunnel before entering administrator credentials over an untrusted network. Do not expose phpMyAdmin to the internet or through a public reverse proxy. Firewall rules are not changed automatically.
 
 For encrypted access using SSH:
 
@@ -370,14 +352,14 @@ For an exact fresh-install test, restore a VM snapshot taken immediately after i
 
 ## Rerunning the installer
 
-Run `sudo bash install.sh` again after resolving a failure. The installer serializes its own runs, preserves existing Asterisk configuration files and existing databases. You are prompted for the desired administrator on each invocation. The installer skips rebuilding the pinned version when its required source-built modules are already installed, and repairs a missing vendor Opus module separately. It does not automatically replace independently installed Asterisk instances or different versions. Package installation and service configuration may still restart Apache or MySQL; schedule reruns in a maintenance window.
+Run `sudo bash install.sh` again after resolving a failure. The installer serializes its own runs, preserves existing Asterisk configuration files and existing databases. Each run reuses its saved administrator. The installer skips rebuilding the pinned version when its required source-built modules are already installed, and repairs a missing vendor Opus module separately. It does not automatically replace independently installed Asterisk instances or different versions. Package installation and service configuration may still restart Apache or MySQL; schedule reruns in a maintenance window.
 
 The installer maintains state under `/var/lib/ivrs-installer/`. Do not remove that directory to force installation over an existing PBX.
 
 ## Security and validation notes
 
 - Use a dedicated server and maintain backups.
-- No shared or hard-coded database passwords are published. Passwords are entered at startup.
+- No shared or hard-coded database passwords are published. Each fresh installation generates a unique random password.
 - Asterisk runs as an unprivileged system user; executable modules remain root-controlled.
 - Keep MySQL, Redis, management interfaces and SIP endpoints inaccessible to untrusted networks.
 - The pinned Asterisk release is not necessarily the latest security-patched release. Review upstream security advisories before exposing it or using it for production traffic.
