@@ -2,6 +2,8 @@
 # ProjectMata IVRS dependency installer (Ubuntu 26.04 LTS, amd64).
 # Run with sudo bash install.sh on a dedicated server.
 set -Eeuo pipefail
+install_start_epoch=$(date +%s)
+read -r install_start_uptime _ < /proc/uptime
 # System configuration and installed binaries must be readable by service users.
 # Credential files and private state use explicit restrictive permissions below.
 umask 022
@@ -599,6 +601,23 @@ ffmpeg -version | sed -n '1p'
 "$AST" -rx 'core show version'
 pma_check || die "Final phpMyAdmin HTTP check failed: $PMA_URL"
 touch "$STATE/complete"
+install_end_epoch=$(date +%s)
+read -r install_end_uptime _ < /proc/uptime
+elapsed=$(( ${install_end_uptime%.*} - ${install_start_uptime%.*} ))
+printf -v runtime '%02d:%02d:%02d' "$((elapsed / 3600))" "$((elapsed / 60 % 60))" "$((elapsed % 60))"
+report=$(printf '%s\n' \
+    'IVRS dependency installation successful' \
+    "Started: $(TZ=Asia/Manila date -d "@$install_start_epoch" '+%F %T %z')" \
+    "Finished: $(TZ=Asia/Manila date -d "@$install_end_epoch" '+%F %T %z')" \
+    "Runtime: $runtime" \
+    "Server: $(hostname)" \
+    "LAN IPv4: ${LAN_IP:-not detected}" \
+    "OS: $PRETTY_NAME ($(uname -m))" \
+    "CPU: $(getconf _NPROCESSORS_ONLN) logical CPUs" \
+    "RAM: $(awk '/^MemTotal:/ {printf "%.1f GiB", $2/1048576}' /proc/meminfo)" \
+    "Root disk: $(df -hP / | awk 'NR==2 {print $2 " total, " $4 " available"}')" \
+    "Asterisk: $ASTERISK_VERSION")
+printf '\n%s\n' "$report"
 printf 'MySQL administrator credentials: %s (root only)\nAudio conversion: ivrs-audio-convert INPUT OUTPUT\n' "$ADMIN_CREDS"
 printf '\nIVRS dependency installation complete.\nLog: %s\nAsterisk CLI: sudo asterisk -rvvvvv\nphpMyAdmin: %s\nConfigure your application database, IVR dialplan, SIP trunks, and TLS separately.\n' "$LOG" "$PMA_URL"
 # Display password only to the operator's controlling terminal, never via tee or logs.
@@ -624,3 +643,26 @@ printf '\nIVRS dependency installation complete.\nLog: %s\nAsterisk CLI: sudo as
     printf 'Keep this terminal private. Use HTTPS or an SSH tunnel for secure database administration.\n'
 } > /dev/tty
 unset admin_password
+
+send_discord_report() {
+    local file=$1 webhook payload status
+    [[ -f $file && ! -L $file && $(stat -c '%u:%a' "$file") =~ ^0:(400|600)$ ]] || return 1
+    webhook=$(< "$file")
+    [[ $webhook =~ ^https://discord\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]+$ ]] || return 1
+    payload=$(jq -nc --arg content "$report" '{content:$content,allowed_mentions:{parse:[]}}') || return 1
+    # Read the secret URL from stdin to keep it out of curl's process arguments.
+    status=$(curl --disable --silent --connect-timeout 5 --max-time 15 \
+        --header 'Content-Type: application/json' --data-binary "$payload" \
+        --output /dev/null --write-out '%{http_code}' --config - \
+        <<< "url = \"$webhook?wait=true\"") || return 1
+    [[ $status == 200 ]]
+}
+
+webhook_file=/etc/ivrs-installer/discord-webhook
+if [[ -e $webhook_file ]]; then
+    if send_discord_report "$webhook_file"; then
+        printf 'Discord confirmed the installation report.\n'
+    else
+        printf 'Installation succeeded. Discord delivery was not confirmed. Check the webhook file, permissions, and network.\n'
+    fi
+fi

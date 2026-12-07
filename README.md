@@ -88,6 +88,17 @@ The installer first collects MySQL administrator credentials before installing p
 
 A successful run ends with an installation summary containing the detected server LAN IP, phpMyAdmin URL, database username and password, Asterisk version, and log location. The password is displayed only on the controlling terminal, not written to the installer log. Keep the terminal private. Failures exit nonzero and report the log path.
 
+### Discord success notification (optional)
+
+To receive a message in a private Discord text channel, create a webhook for that channel in **Server Settings → Integrations**. On each Ubuntu server that should report to you, run these commands before starting the installer:
+
+```bash
+sudo install -d -m 0700 /etc/ivrs-installer
+sudo bash -c 'umask 077; read -rsp "Paste Discord webhook URL: " url && printf "\n" && printf "%s\n" "$url" > /etc/ivrs-installer/discord-webhook && chmod 0600 /etc/ivrs-installer/discord-webhook'
+```
+
+Paste the URL at the hidden prompt and press Enter. Keep the URL out of GitHub. Each successful installation or rerun prints a report with start and finish times in Asia/Manila, elapsed time, hostname, LAN IPv4, OS, logical CPU count, RAM, root disk capacity and available space, and Asterisk version. Configured servers post that report after all installer checks pass. Database credentials and logs stay on the machine. If Discord delivery cannot be confirmed, the installer records a warning and preserves the successful installation result.
+
 ## MySQL administrator credentials
 
 At startup the installer asks only for your desired local MySQL administrator username, password and password confirmation:
