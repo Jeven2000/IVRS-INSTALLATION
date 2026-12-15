@@ -3,35 +3,16 @@
 set -uo pipefail
 export LC_ALL=C
 die() { echo "$*" >&2; exit 1; }
-# Direct Discord delivery. Keep the webhook out of Git, logs and curl arguments.
+# PRIVATE deployment copy. Contains the Discord webhook. Keep access restricted.
 set +x
-hook_file=/root/.ivrs-discord-webhook
-valid_hook() {
-    [[ $1 =~ ^https://discord\.com/api/webhooks/[0-9]+/[A-Za-z0-9._-]+$ ]]
-}
-if [[ $# == 1 && $1 == --set-webhook ]]; then
-    (( EUID == 0 )) || die 'Use sudo for webhook setup.'
-    printf 'Discord webhook URL (hidden): ' >/dev/tty
-    IFS= read -rs hook_value </dev/tty || die 'Unable to read webhook.'
-    printf '\n' >/dev/tty
-    valid_hook "$hook_value" || die 'Expected https://discord.com/api/webhooks/ID/TOKEN'
-    umask 077
-    hook_tmp=$(mktemp /root/.ivrs-hook.XXXXXXXX)
-    trap 'rm -f -- "$hook_tmp"' EXIT
-    printf '%s\n' "$hook_value" > "$hook_tmp"
-    mv -T "$hook_tmp" "$hook_file"
-    echo 'Direct Discord notifications configured. No other action taken.'
-    exit 0
-fi
+unset discord_url
+discord_url='https://discord.com/api/webhooks/1579374211204382725/c_lUmYnTDh9o5yLfR5H7WZFeUfUNRg1vnQwdvLUhcXaEDoaLvxqacMk-5w-kuIiB25NS'
 report_host=$(hostname || echo unknown)
 discord_ready=0
 discord_errors=0
 discord_init() {
     [[ ${IVRS_REPORTING:-1} != 0 ]] || return 0
-    if [[ ! -f $hook_file || -L $hook_file || $(stat -c '%u:%a' "$hook_file" 2>/dev/null) != 0:600 ]] ||
-       ! IFS= read -r discord_url < "$hook_file" || ! valid_hook "$discord_url"; then
-        echo 'Discord skipped. Configure with --set-webhook.' >&2
-    elif command -v curl >/dev/null && [[ -s /etc/ssl/certs/ca-certificates.crt ]]; then
+    if command -v curl >/dev/null && [[ -s /etc/ssl/certs/ca-certificates.crt ]]; then
         discord_ready=1
     else
         echo 'Discord unavailable without curl and CA certificates.' >&2
@@ -70,7 +51,7 @@ verbose=0
 case "$#:${1:-}" in
     0:) ;;
     1:--verbose) verbose=1 ;;
-    *) echo 'Usage: sudo bash check.sh [--verbose | --set-webhook]' >&2; exit 64 ;;
+    *) echo 'Usage: sudo bash check.sh [--verbose]' >&2; exit 64 ;;
 esac
 declare -A count=([PASS]=0 [WARNING]=0 [FAILED]=0 [SKIP]=0 [INFO]=0)
 declare -A color=([PASS]=32 [WARNING]=33 [FAILED]=31 [SKIP]=36 [INFO]=34)
