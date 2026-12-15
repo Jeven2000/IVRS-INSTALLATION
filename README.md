@@ -13,6 +13,17 @@ This repository prepares the web, database, media, caching and telephony service
 
 It does not deploy the ProjectMata IVRS application itself, configure customer SIP credentials or create a live IVR flow.
 
+## Diagnose a stalled server
+
+Run `sudo bash install.sh --check` from the updated checkout. This mode exits before the installation lock, package changes, credentials and Discord reporting. It prints a local report to the terminal. For a private temporary copy use the following commands.
+
+```bash
+umask 077
+report=$(mktemp /dev/shm/ivrs-check.XXXXXXXX) && sudo bash install.sh --check 2>&1 | tee "$report"
+```
+
+Review kernel errors and D-state threads first. Compare repeated samples with drive latency, pressure, RAID status, SMART output, free space, package processes and service states. A blocked journal alone cannot identify the failing component. Missing utilities are skipped. Hardware RAID may require the controller management console. Some reads may still hang if the kernel cannot complete disk I/O. Avoid a second installation during a stall. Review logs for machine identifiers before sharing.
+
 ## Quick start
 
 On an Ubuntu 26.04.1 LTS server, run:
@@ -23,7 +34,7 @@ curl -fsSL https://raw.githubusercontent.com/Jeven2000/IVRS-INSTALLATION/main/in
 sudo bash install.sh
 ```
 
-On first setup, enter the MySQL administrator username (Enter defaults to root), password and password confirmation. Both password entries are hidden. After confirmation the installation continues automatically. Reruns reuse saved credentials. Your operating system may request your sudo password before it starts. Running the command enables start and completion reports to the ProjectMata operator’s Discord channel as described below. To disable both reports, use `sudo IVRS_REPORTING=0 bash install.sh`. Inspect the downloaded script before executing it with root privileges. For reproducible deployments, replace the branch name in the raw GitHub URL with a reviewed commit SHA.
+On first setup, enter the MySQL administrator username (Enter defaults to root), password and password confirmation. Both password entries are hidden. After confirmation the installation continues automatically. Reruns reuse saved credentials. Your operating system may request your sudo password before it starts. For optional direct Discord start and completion reports, run `sudo bash install.sh --set-webhook` before installation. To disable both reports, use `sudo IVRS_REPORTING=0 bash install.sh`. Inspect the downloaded script before executing it with root privileges. For reproducible deployments, replace the branch name in the raw GitHub URL with a reviewed commit SHA.
 
 ### Alternative: Git clone
 
@@ -90,9 +101,9 @@ A successful run ends with an installation summary containing the detected serve
 
 ### Automatic Discord notifications
 
-The installer sends a start event with hostname and start time after preflight. If curl or the CA bundle is missing, the first event follows the automatic prerequisite installation. A second event follows the final service, module and phpMyAdmin checks. It includes hostname, start and finish times in Asia/Manila, runtime, LAN IPv4, OS, logical CPUs, RAM, root filesystem capacity and available space, and Asterisk version. The relay forwards these fields to the ProjectMata operator's Discord channel. Credentials and log contents stay on the machine.
+The installer sends a start event with hostname and start time after preflight. If curl or the CA bundle is missing, the first event follows the automatic prerequisite installation. A second event follows the final service, module and phpMyAdmin checks. It includes hostname, start and finish times in Asia/Manila, runtime, LAN IPv4, OS, logical CPUs, RAM, root filesystem capacity and available space, and Asterisk version. The installer sends these fields directly to your configured Discord webhook. Credentials and log contents stay on the machine.
 
-The default clone and install commands enable reporting automatically. The webhook secret is held by the hosted relay. A delivery failure records a warning and allows installation to continue. A failed installation never sends a success event.
+Run `sudo bash install.sh --set-webhook` once per server and paste the full Discord webhook URL at the hidden prompt. This command only saves the URL in `/root/.ivrs-discord-webhook` (root, mode 0600). Repeat to change it. Without a configured URL, notifications are skipped. Never commit a webhook token. A delivery failure records a warning and allows installation to continue. A failed installation never sends a success event.
 
 ## MySQL administrator credentials
 
