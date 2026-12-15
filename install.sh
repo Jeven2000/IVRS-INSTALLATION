@@ -19,7 +19,7 @@ ROOT_CREDS=/root/ivrs-mysql-root.cnf
 ADMIN_CREDS=/root/ivrs-mysql-admin.cnf
 APT=(apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=120)
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-step() { printf '\n[%s] %s\n' "$(date -Is)" "$*"; }
+
 if [[ ${1:-} == --check ]]; then
     echo 'Diagnostics moved to check.sh. Run sudo bash check.sh separately.' >&2
     exit 64
@@ -50,6 +50,117 @@ case "$#:${1:-}" in
     1:--configure-mysql-admin) configure_admin=1 ;;
     *) die 'Usage: sudo bash install.sh [--set-webhook | --configure-mysql-admin]' ;;
 esac
+report_host=$(hostname || echo unknown)
+discord_ready=0
+discord_errors=0
+discord_init() {
+    [[ ${IVRS_REPORTING:-1} != 0 ]] || return 0
+    if [[ ! -f $hook_file || -L $hook_file || $(stat -c '%u:%a' "$hook_file" 2>/dev/null) != 0:600 ]] ||
+       ! IFS= read -r discord_url < "$hook_file" || ! valid_hook "$discord_url"; then
+        echo 'Discord skipped. Configure with --set-webhook.' >&2
+    elif command -v curl >/dev/null && [[ -s /etc/ssl/certs/ca-certificates.crt ]]; then
+        discord_ready=1
+    else
+        echo 'Discord unavailable without curl and CA certificates.' >&2
+    fi
+    return 0
+}
+discord_send() {
+    (( discord_ready )) || return 0
+    local message status attempt
+    printf -v message 'IVRS %s | %s | %s\n%s' "$mode" "$report_host" "$(TZ=Asia/Manila date '+%F %T %z')" "$1"
+    # Escape JSON string content, including line breaks. Disable all mentions.
+    message=${message//\\/\\\\}
+    message=${message//\"/\\\"}
+    message=${message//$'\n'/\\n}
+    message=${message//[[:cntrl:]]/ }
+    for attempt in 1 2; do
+        if status=$(printf 'url = "%s?wait=true"\n' "$discord_url" |
+            curl --disable --config - --silent --connect-timeout 3 --max-time 6 \
+                --output /dev/null --write-out '%{http_code}' --header 'Content-Type: application/json' \
+                --data-binary "{\"allowed_mentions\":{\"parse\":[]},\"content\":\"$message\"}") && [[ $status == 200 ]]; then
+            discord_errors=0
+            return 0
+        fi
+        [[ $status == 429 && $attempt == 1 ]] || break
+        sleep 2 || :
+    done
+    printf 'Discord delivery unconfirmed (HTTP %s).\n' "${status:-unavailable}" >&2
+    discord_errors=$((discord_errors + 1))
+    if (( discord_errors >= 2 )); then
+        echo 'Pausing Discord updates until the final report.' >&2
+        discord_ready=0
+    fi
+    return 0
+}
+mode=INSTALL
+stage='Server preflight'
+progress_started=0
+apt_events=
+WORK=
+install_exit() {
+    local rc=$?
+    trap - EXIT ERR
+    set +e
+    if (( rc != 0 )); then
+        if (( discord_errors >= 2 )); then discord_init; fi
+        discord_send "FAILED | $stage | exit $rc | See $LOG on the server"
+    fi
+    [[ -z $apt_events ]] || rm -f -- "$apt_events"
+    [[ -z $WORK ]] || rm -rf -- "$WORK"
+    exit "$rc"
+}
+begin_reports() {
+    discord_init
+    if (( discord_ready )); then
+        progress_started=1
+        discord_send "STARTED | $(TZ=Asia/Manila date -d "@$install_start_epoch" '+%F %T %z')"
+    fi
+    return 0
+}
+step() {
+    printf '\n[%s] %s\n' "$(date -Is)" "$*"
+    local next=$*
+    case "$next" in
+        'MySQL administrator verified:'*) next='MySQL administrator verified' ;;
+        'phpMyAdmin available at '*) next='phpMyAdmin HTTP check passed' ;;
+    esac
+    discord_send "DONE | $stage
+NEXT | $next"
+    stage=$next
+}
+install_packages() {
+    local rc=0 pkg list='' total=0
+    if [[ ${IVRS_REPORTING:-1} == 0 || ! -f $hook_file ]] || ! apt_events=$(mktemp "$STATE/apt-events.XXXXXXXX"); then
+        "${APT[@]}" install -y "$@"
+        return
+    fi
+    discord_send "APT starting | $1 and dependencies ($# requested)"
+    "${APT[@]}" -o APT::Status-Fd=3 install -y "$@" 3>"$apt_events" || rc=$?
+    if (( ! progress_started )); then begin_reports; fi
+    # Only forward validated package names from APT's machine-readable progress.
+    while IFS= read -r pkg; do
+        if (( ${#list} + ${#pkg} > 1450 )); then
+            discord_send "APT installed or upgraded | $list"
+            list=''
+        fi
+        list+="${list:+, }$pkg"
+        total=$((total + 1))
+    done < <(awk -F: '/^pmstatus:/ && /:Installed / && $2 ~ /^[a-z0-9][a-z0-9.+-]*$/ && !seen[$2]++ {print $2}' "$apt_events")
+    if [[ -n $list ]]; then discord_send "APT installed or upgraded | $list"; fi
+    rm -f -- "$apt_events" || :
+    apt_events=
+    if (( rc )); then
+        discord_send "APT FAILED | $1 group | exit $rc | $total package completions recorded"
+    else
+        discord_send "APT DONE | $1 group | $total package completions recorded"
+    fi
+    return "$rc"
+}
+trap install_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+begin_reports
 source /etc/os-release
 # /etc/os-release defines VERSION; keep the PBX release independent.
 readonly ASTERISK_VERSION=20.19.0
@@ -65,8 +176,7 @@ if [[ ! -e $LOG ]]; then (umask 077; touch "$LOG"); fi
 chmod 0600 "$LOG"
 exec > >(tee -a "$LOG") 2>&1
 trap 'rc=$?; printf "Installation failed (exit %s, line %s). See %s\n" "$rc" "$LINENO" "$LOG" >&2; exit "$rc"' ERR
-WORK=
-trap '[[ -z $WORK ]] || rm -rf -- "$WORK"' EXIT
+
 
 # Refuse to replace an independently installed PBX.
 if [[ ! -f $STATE/managed ]]; then
@@ -79,39 +189,8 @@ if [[ -x $AST && $("$AST" -V) != "Asterisk ${ASTERISK_VERSION}" ]]; then
     die 'A different Asterisk version is installed; refusing to overwrite it.'
 fi
 
-report_host=$(hostname)
-notify_install() {
-    [[ ${IVRS_REPORTING:-1} != 0 ]] || return 0
-    local event=$1 status message url
-    if [[ ! -f $hook_file || -L $hook_file || $(stat -c '%u:%a' "$hook_file") != 0:600 ]] ||
-       ! IFS= read -r url < "$hook_file" || ! valid_hook "$url"; then
-        echo 'Discord skipped. Configure with sudo bash install.sh --set-webhook.'
-        return 0
-    fi
-    if [[ $event == started ]]; then
-        printf -v message 'IVRS installation started\nServer: %s\nStarted: %s' "$report_host" "$(TZ=Asia/Manila date -d "@$install_start_epoch" '+%F %T %z')"
-    else
-        message=$report
-    fi
-    # Escape JSON string content, including line breaks. Disable all mentions.
-    message=${message//\\/\\\\}
-    message=${message//\"/\\\"}
-    message=${message//$'\n'/\\n}
-    message=${message//[[:cntrl:]]/ }
-    if status=$(printf 'url = "%s?wait=true"\n' "$url" |
-        curl --disable --config - --silent --connect-timeout 5 --max-time 15 \
-            --output /dev/null --write-out '%{http_code}' --header 'Content-Type: application/json' \
-            --data-binary "{\"allowed_mentions\":{\"parse\":[]},\"content\":\"$message\"}") && [[ $status == 200 ]]; then
-        printf 'Discord confirmed the %s notification.\n' "$event"
-    else
-        printf 'Discord delivery unconfirmed for %s (HTTP %s).\n' "$event" "${status:-unavailable}"
-    fi
-}
-start_sent=0
-if command -v curl >/dev/null && [[ -s /etc/ssl/certs/ca-certificates.crt ]]; then
-    notify_install started
-    start_sent=1
-fi
+stage="MySQL credentials and local configuration"
+discord_send "Preflight passed | $stage"
 
 # A run keeps the same credential across interruptions, including the interval
 # between ALTER USER and publication of the final client file.
@@ -180,12 +259,12 @@ repair_mysql_config_permissions
 
 step 'Installing Ubuntu package prerequisites'
 "${APT[@]}" -o APT::Update::Error-Mode=any update
-"${APT[@]}" install -y ca-certificates curl wget software-properties-common
-if (( ! start_sent )); then notify_install started; fi
+install_packages ca-certificates curl wget software-properties-common
+
 add-apt-repository -y -n universe
 "${APT[@]}" -o APT::Update::Error-Mode=any update
 # Explicit dependency list avoids obsolete packages and interactive install_prereq prompts.
-"${APT[@]}" install -y \
+install_packages \
     openssh-server openssh-client apache2 mysql-server php libapache2-mod-php php-cli php-mysql \
     php-mbstring php-xml php-curl php-zip php-gd php-intl php-bcmath php-redis \
     redis-server redis-tools ffmpeg lame sox libsox-fmt-all flac opus-tools vorbis-tools mpg123 nodejs npm tzdata \
@@ -201,7 +280,7 @@ add-apt-repository -y -n universe
     libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libsoxr-dev libsamplerate0-dev unixodbc-dev
 # libwebm-dev is optional; it is not required for native VP8 passthrough.
 if apt-cache show libwebm-dev 2>/dev/null | grep -q "^Package: libwebm-dev$"; then
-    "${APT[@]}" install -y libwebm-dev
+    install_packages libwebm-dev
 fi
 
 step 'Configuring OpenSSH Server'
@@ -227,7 +306,7 @@ if dpkg-query -W -f='${Status}' docker-ce 2>/dev/null | grep -q 'install ok inst
     docker compose version >/dev/null || die 'Existing Docker CE requires its Compose plugin.'
     docker buildx version >/dev/null || die 'Existing Docker CE requires its Buildx plugin.'
 else
-    "${APT[@]}" install -y docker.io docker-compose-v2 docker-buildx
+    install_packages docker.io docker-compose-v2 docker-buildx
 fi
 systemctl enable --now containerd docker
 docker info --format '{{.ServerVersion}}'
@@ -239,7 +318,7 @@ printf '%s\n' \
     'phpmyadmin phpmyadmin/reconfigure-webserver multiselect' \
     'phpmyadmin phpmyadmin/dbconfig-install boolean false' \
     | debconf-set-selections
-"${APT[@]}" install -y phpmyadmin
+install_packages phpmyadmin
 phpenmod mbstring redis
 # Use the package's Apache settings and permit local/private LAN access.
 if [[ -L /etc/apache2/conf-enabled/phpmyadmin.conf ]]; then
@@ -402,7 +481,7 @@ mysql_root -e 'SHOW GRANTS FOR CURRENT_USER();'
 step "MySQL administrator verified: $admin_user@localhost"
 step 'Clean database setup: no application databases or additional users created.'
 
-step "Building Asterisk ${ASTERISK_VERSION}"
+step "Checking Asterisk ${ASTERISK_VERSION}"
 rebuild=0
 if [[ ! -x $AST ]] || [[ $("$AST" -V) != "Asterisk ${ASTERISK_VERSION}" ]]; then rebuild=1; fi
 for module in chan_sip chan_pjsip res_pjsip res_rtp_asterisk res_srtp format_mp3 codec_resample format_wav format_wav_gsm format_sln format_pcm format_gsm format_ogg_vorbis; do
@@ -424,6 +503,7 @@ if [[ $rebuild == 1 ]]; then
     done
     [[ $downloaded == 1 ]] || die 'Unable to download the pinned source archive and its checksum.'
     sha256sum --check --strict "asterisk-${ASTERISK_VERSION}.sha256"
+    step "Building and installing Asterisk $ASTERISK_VERSION"
     tar -xzf "$archive"
     cd "asterisk-${ASTERISK_VERSION}"
     # Asterisk's upstream MP3 and bundled PJSIP downloads are performed by the build.
@@ -707,7 +787,8 @@ report=$(printf '%s\n' \
     "Runtime: $runtime" "Server: $report_host" "LAN IPv4: ${LAN_IP:-not detected}" \
     "OS: $os_spec" "CPU: $cpu_count logical CPUs" "RAM: $ram_spec" \
     "Root disk: $disk_spec" "Asterisk: $ASTERISK_VERSION")
-notify_install completed
+if (( discord_errors >= 2 )); then discord_init; fi
+discord_send "$report"
 printf '\n%s\n' "$report"
 printf 'MySQL administrator credentials: %s (root only)\nAudio conversion: ivrs-audio-convert INPUT OUTPUT\n' "$ADMIN_CREDS"
 printf '\nIVRS dependency installation complete.\nLog: %s\nAsterisk CLI: sudo asterisk -rvvvvv\nphpMyAdmin: %s\nConfigure your application database, IVR dialplan, SIP trunks, and TLS separately.\n' "$LOG" "$PMA_URL"
