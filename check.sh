@@ -1,18 +1,91 @@
 #!/usr/bin/env bash
-# Standalone local diagnostics. No installer, package changes or reporting.
+# Standalone local diagnostics. Optional direct Discord summaries.
 set -uo pipefail
 export LC_ALL=C
+die() { echo "$*" >&2; exit 1; }
+# Direct Discord delivery. Keep the webhook out of Git, logs and curl arguments.
+set +x
+hook_file=/root/.ivrs-discord-webhook
+valid_hook() {
+    [[ $1 =~ ^https://discord\.com/api/webhooks/[0-9]+/[A-Za-z0-9._-]+$ ]]
+}
+if [[ $# == 1 && $1 == --set-webhook ]]; then
+    (( EUID == 0 )) || die 'Use sudo for webhook setup.'
+    printf 'Discord webhook URL (hidden): ' >/dev/tty
+    IFS= read -rs hook_value </dev/tty || die 'Unable to read webhook.'
+    printf '\n' >/dev/tty
+    valid_hook "$hook_value" || die 'Expected https://discord.com/api/webhooks/ID/TOKEN'
+    umask 077
+    hook_tmp=$(mktemp /root/.ivrs-hook.XXXXXXXX)
+    trap 'rm -f -- "$hook_tmp"' EXIT
+    printf '%s\n' "$hook_value" > "$hook_tmp"
+    mv -T "$hook_tmp" "$hook_file"
+    echo 'Direct Discord notifications configured. No other action taken.'
+    exit 0
+fi
+report_host=$(hostname || echo unknown)
+discord_ready=0
+discord_errors=0
+discord_init() {
+    [[ ${IVRS_REPORTING:-1} != 0 ]] || return 0
+    if [[ ! -f $hook_file || -L $hook_file || $(stat -c '%u:%a' "$hook_file" 2>/dev/null) != 0:600 ]] ||
+       ! IFS= read -r discord_url < "$hook_file" || ! valid_hook "$discord_url"; then
+        echo 'Discord skipped. Configure with --set-webhook.' >&2
+    elif command -v curl >/dev/null && [[ -s /etc/ssl/certs/ca-certificates.crt ]]; then
+        discord_ready=1
+    else
+        echo 'Discord unavailable without curl and CA certificates.' >&2
+    fi
+    return 0
+}
+discord_send() {
+    (( discord_ready )) || return 0
+    local message status attempt
+    printf -v message 'IVRS %s | %s | %s\n%s' "$mode" "$report_host" "$(TZ=Asia/Manila date '+%F %T %z')" "$1"
+    # Escape JSON string content, including line breaks. Disable all mentions.
+    message=${message//\\/\\\\}
+    message=${message//\"/\\\"}
+    message=${message//$'\n'/\\n}
+    message=${message//[[:cntrl:]]/ }
+    for attempt in 1 2; do
+        if status=$(printf 'url = "%s?wait=true"\n' "$discord_url" |
+            curl --disable --config - --silent --connect-timeout 3 --max-time 6 \
+                --output /dev/null --write-out '%{http_code}' --header 'Content-Type: application/json' \
+                --data-binary "{\"allowed_mentions\":{\"parse\":[]},\"content\":\"$message\"}") && [[ $status == 200 ]]; then
+            discord_errors=0
+            return 0
+        fi
+        [[ $status == 429 && $attempt == 1 ]] || break
+        sleep 2 || :
+    done
+    printf 'Discord delivery unconfirmed (HTTP %s).\n' "${status:-unavailable}" >&2
+    discord_errors=$((discord_errors + 1))
+    if (( discord_errors >= 2 )); then
+        echo 'Pausing Discord updates until the final report.' >&2
+        discord_ready=0
+    fi
+    return 0
+}
 verbose=0
 case "$#:${1:-}" in
     0:) ;;
     1:--verbose) verbose=1 ;;
-    *) echo 'Usage: sudo bash check.sh [--verbose]' >&2; exit 64 ;;
+    *) echo 'Usage: sudo bash check.sh [--verbose | --set-webhook]' >&2; exit 64 ;;
 esac
 declare -A count=([PASS]=0 [WARNING]=0 [FAILED]=0 [SKIP]=0 [INFO]=0)
 declare -A color=([PASS]=32 [WARNING]=33 [FAILED]=31 [SKIP]=36 [INFO]=34)
+batch=''
+group='Access'
+flush_checks() {
+    if [[ -n $batch ]]; then discord_send "$group"$'\n'"$batch"; fi
+    batch=''
+}
 show() {
     local s=$1
     ((count[$s]+=1))
+    local line="$s | $2 | ${3:0:200}"
+    if (( ${#batch} + ${#line} > 1450 )); then flush_checks; fi
+    batch+="$line"$'\n'
     if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
         printf '\033[1;%sm%-8s\033[0m' "${color[$s]}" "$s"
     else
@@ -20,7 +93,7 @@ show() {
     fi
     printf ' %-23s %s\n' "$2" "$3"
 }
-section() { printf '\n== %s ==\n' "$1"; }
+section() { flush_checks; group=$1; printf '\n== %s ==\n' "$1"; }
 details() { if (( verbose )); then printf '%s\n' "$1"; fi; }
 probe() {
     local label=$1 rc=0 out level=INFO note='Collected'
@@ -88,6 +161,23 @@ kernel_events() {
         show PASS "$title" 'No matching events in sampled log'
     fi
 }
+mode=CHECK
+discord_init
+discord_send 'STARTED | Server health check'
+check_exit() {
+    local rc=$? result=FINISHED
+    if (( rc > 2 )); then result=INTERRUPTED
+    elif (( rc == 2 )); then result=FAILED
+    elif (( rc == 1 )); then result=WARNING
+    fi
+    if (( discord_errors >= 2 )); then discord_init; fi
+    flush_checks
+    discord_send "$result | FAILED ${count[FAILED]} | WARNING ${count[WARNING]} | PASS ${count[PASS]} | SKIP ${count[SKIP]} | INFO ${count[INFO]}"
+    exit "$rc"
+}
+trap check_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 printf 'IVRS server health | %s | %s\n' "$(date -Is)" "$(uname -srmo)"
 if (( EUID != 0 )); then show WARNING 'Permissions' 'Run with sudo for full access'; fi
 section 'Storage and blocked tasks'
