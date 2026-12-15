@@ -30,7 +30,7 @@ sudo bash "$work/check.sh" --verbose 2>&1 | tee "$work/server-health.log"
 echo "$work/server-health.log"
 ```
 
-The checker runs locally without installing packages, repairing filesystems or sending notifications. Terminal output uses color. Piped reports use plain text. PASS applies only to the sampled check. INFO shows observations and SKIP means unavailable. WARNING includes active package tools, blocked threads, at least 20% I/O wait in the last sample or at least 90% space or inode usage. FAILED includes storage errors this boot, read-only root, full filesystems or SMART failure flags. Exit codes are 0 for no warnings or failures, 1 for warnings, 2 for failures and 64 for invalid arguments. Skipped checks can occur with exit 0.
+The checker runs locally without installing packages or repairing filesystems. If a Discord webhook is configured, the checker sends section results and totals. Use `sudo IVRS_REPORTING=0 bash check.sh` for a local-only run. Terminal output uses color. Piped reports use plain text. PASS applies only to the sampled check. INFO shows observations and SKIP means unavailable. WARNING includes active package tools, blocked threads, at least 20% I/O wait in the last sample or at least 90% space or inode usage. FAILED includes storage errors this boot, read-only root, full filesystems or SMART failure flags. Exit codes are 0 for no warnings or failures, 1 for warnings, 2 for failures and 64 for invalid arguments. Skipped checks can occur with exit 0.
 
 Review kernel errors and D-state threads first. Compare repeated samples with drive latency, pressure, RAID status, SMART output, free space, package processes and service states. A blocked journal alone cannot identify the failing component. Missing utilities are skipped. Hardware RAID may require the controller management console. Some reads may still hang if the kernel cannot complete disk I/O. Avoid a second installation during a stall. Review logs for machine identifiers before sharing.
 
@@ -44,7 +44,7 @@ curl -fsSL https://raw.githubusercontent.com/Jeven2000/IVRS-INSTALLATION/main/in
 sudo bash install.sh
 ```
 
-On first setup, enter the MySQL administrator username (Enter defaults to root), password and password confirmation. Both password entries are hidden. After confirmation the installation continues automatically. Reruns reuse saved credentials. Your operating system may request your sudo password before it starts. For optional direct Discord start and completion reports, run `sudo bash install.sh --set-webhook` before installation. To disable both reports, use `sudo IVRS_REPORTING=0 bash install.sh`. Inspect the downloaded script before executing it with root privileges. For reproducible deployments, replace the branch name in the raw GitHub URL with a reviewed commit SHA.
+On first setup, enter the MySQL administrator username (Enter defaults to root), password and password confirmation. Both password entries are hidden. After confirmation the installation continues automatically. Reruns reuse saved credentials. Your operating system may request your sudo password before it starts. For optional direct Discord progress reports, run `sudo bash install.sh --set-webhook` before installation. To disable installation reports, use `sudo IVRS_REPORTING=0 bash install.sh`. Inspect the downloaded script before executing it with root privileges. For reproducible deployments, replace the branch name in the raw GitHub URL with a reviewed commit SHA.
 
 ### Alternative: Git clone
 
@@ -111,9 +111,16 @@ A successful run ends with an installation summary containing the detected serve
 
 ### Automatic Discord notifications
 
-The installer sends a start event with hostname and start time after preflight. If curl or the CA bundle is missing, the first event follows the automatic prerequisite installation. A second event follows the final service, module and phpMyAdmin checks. It includes hostname, start and finish times in Asia/Manila, runtime, LAN IPv4, OS, logical CPUs, RAM, root filesystem capacity and available space, and Asterisk version. The installer sends these fields directly to your configured Discord webhook. Credentials and log contents stay on the machine.
+Configure direct Discord delivery once per server using either script. Both use the same root-owned file at `/root/.ivrs-discord-webhook` (mode 0600). The hidden prompt accepts a full Discord webhook URL. Setup exits without running a check or installation. Repeat to replace the URL. Never commit it.
 
-Run `sudo bash install.sh --set-webhook` once per server and paste the full Discord webhook URL at the hidden prompt. This command only saves the URL in `/root/.ivrs-discord-webhook` (root, mode 0600). Repeat to change it. Without a configured URL, notifications are skipped. Never commit a webhook token. A delivery failure records a warning and allows installation to continue. A failed installation never sends a success event.
+```bash
+sudo bash check.sh --set-webhook
+```
+
+- **check.sh** sends a start message, each result grouped by section, and a final count by severity. Summaries include the hostname, Manila time, device labels, model, resource readings and status notes. Raw logs and verbose output stay local.
+- **install.sh** reports startup, stage changes, APT group starts and outcomes, and package names from APT completion events in batches after each package command. Upgrades are included. A failure reports the stage and exit code. The success report includes hostname, Manila times, runtime, LAN IPv4, OS, CPU count, RAM, root disk usage and Asterisk version. Credentials stay local.
+- Both require curl and CA certificates for delivery. The installer retries initialization after prerequisites. Missing configuration skips delivery. Two consecutive delivery failures pause progress messages until the final attempt. Delivery is best effort. Power loss or a hard freeze may prevent a final message.
+- To disable reporting for one run, use `sudo IVRS_REPORTING=0 bash check.sh` or `sudo IVRS_REPORTING=0 bash install.sh`.
 
 ## MySQL administrator credentials
 
