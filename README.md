@@ -13,14 +13,24 @@ This repository prepares the web, database, media, caching and telephony service
 
 It does not deploy the ProjectMata IVRS application itself, configure customer SIP credentials or create a live IVR flow.
 
-## Diagnose a stalled server
+## Standalone server check
 
-Run `sudo bash install.sh --check` from the updated checkout. This mode exits before the installation lock, package changes, credentials and Discord reporting. It prints a local report to the terminal. For a private temporary copy use the following commands.
+Use `check.sh` for diagnostics and `install.sh` for installation. Each runs independently. The old `install.sh --check` exits with a reminder and never starts setup.
 
 ```bash
-umask 077
-report=$(mktemp /dev/shm/ivrs-check.XXXXXXXX) && sudo bash install.sh --check 2>&1 | tee "$report"
+work=$(mktemp -d /dev/shm/ivrs.XXXXXXXX) &&
+curl -fsSL https://raw.githubusercontent.com/Jeven2000/IVRS-INSTALLATION/main/check.sh -o "$work/check.sh" &&
+sudo bash "$work/check.sh"
 ```
+
+For a detailed temporary report from the same shell, run the following.
+
+```bash
+sudo bash "$work/check.sh" --verbose 2>&1 | tee "$work/server-health.log"
+echo "$work/server-health.log"
+```
+
+The checker runs locally without installing packages, repairing filesystems or sending notifications. Terminal output uses color. Piped reports use plain text. PASS applies only to the sampled check. INFO shows observations and SKIP means unavailable. WARNING includes active package tools, blocked threads, at least 20% I/O wait in the last sample or at least 90% space or inode usage. FAILED includes storage errors this boot, read-only root, full filesystems or SMART failure flags. Exit codes are 0 for no warnings or failures, 1 for warnings, 2 for failures and 64 for invalid arguments. Skipped checks can occur with exit 0.
 
 Review kernel errors and D-state threads first. Compare repeated samples with drive latency, pressure, RAID status, SMART output, free space, package processes and service states. A blocked journal alone cannot identify the failing component. Missing utilities are skipped. Hardware RAID may require the controller management console. Some reads may still hang if the kernel cannot complete disk I/O. Avoid a second installation during a stall. Review logs for machine identifiers before sharing.
 
