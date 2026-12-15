@@ -20,95 +20,9 @@ ADMIN_CREDS=/root/ivrs-mysql-admin.cnf
 APT=(apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=120)
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 step() { printf '\n[%s] %s\n' "$(date -Is)" "$*"; }
-# Read-only diagnostics run before installer state, logging, lock and reporting.
-probe() {
-    local label=$1 rc
-    shift
-    printf '\n--- %s ---\n' "$label"
-    if ! command -v "$1" >/dev/null; then
-        printf 'SKIP: %s unavailable\n' "$1"
-    elif timeout -k 2s 10s "$@" 2>&1; then
-        :
-    else
-        rc=$?
-        printf 'CHECK: %s returned %d (124/137 may indicate timeout)\n' "$1" "$rc"
-    fi
-}
-check_server() {
-    local disk type tool log blocked previous mountopts
-    local pattern='blocked for more than|I/O error|Buffer I/O|blk_update_request|medium error|hardware error|EXT4-fs (error|warning)|JBD2:|aborted journal|remount.*read-only|ata[0-9].*(reset|failed)|scsi.*(abort|error)|nvme.*(timeout|reset)|megaraid.*(fail|error)|out of memory|oom-kill|machine check|thermal throttling|watchdog:.*lockup'
-    printf 'IVRS local diagnostics | %s | %s\n' "$(date -Is)" "$(uname -srmo)"
-    if (( EUID != 0 )); then echo 'Limited access. Use sudo for kernel and drive checks.'; fi
-    printf '\n--- Current kernel warnings ---\n'
-    if log=$(timeout -k 2 8 dmesg -T); then
-        if grep -Ei "$pattern" <<< "$log" | tail -100; then
-            echo 'WARN: kernel events found. Compare timestamps with the stall.'
-        else
-            echo 'No matching events in the current kernel buffer.'
-        fi
-    else
-        echo 'UNKNOWN: kernel buffer unavailable.'
-    fi
-    if blocked=$(timeout -k 2 8 ps -eLo stat,pid,tid,comm,wchan:36 | awk '$1 ~ /^D/'); then
-        if [[ -n $blocked ]]; then
-            printf 'WARN: threads waiting in D state. Repeat to check persistence.\n%s\n' "$blocked"
-        else
-            echo 'No D-state threads at sampling time.'
-        fi
-    else
-        echo 'UNKNOWN: process sampling failed.'
-    fi
-    probe 'CPU load and uptime' uptime
-    probe 'RAM and swap' free -h
-    probe 'CPU and I/O wait (wa)' vmstat 1 3
-    probe 'Pressure stalls' cat /proc/pressure/{cpu,io,memory}
-    probe 'Disk statistics' cat /proc/diskstats
-    probe 'Drive latency and utilization' iostat -dx 1 2
-    probe 'Server model' cat /sys/class/dmi/id/{sys_vendor,product_name}
-    probe 'CPU' lscpu
-    probe 'Temperatures' sensors
-    probe 'PCI controllers' lspci -nn
-    probe 'Block devices' lsblk -o NAME,TYPE,SIZE,MODEL,ROTA,RO,MOUNTPOINTS
-    probe 'Software RAID' cat /proc/mdstat
-    for tool in perccli64 storcli64 storcli perccli /opt/MegaRAID/perccli/perccli64 /opt/MegaRAID/storcli/storcli64; do
-        if command -v "$tool" >/dev/null; then
-            probe 'RAID virtual disks' "$tool" /call/vall show
-            probe 'RAID physical disks' "$tool" /call/eall/sall show
-            break
-        fi
-    done
-    if command -v ssacli >/dev/null; then probe 'Smart Array' ssacli ctrl all show config; fi
-    echo 'Hardware RAID can hide individual drives. Check controller logs if physical status is missing.'
-    if command -v smartctl >/dev/null; then
-        while read -r disk type; do
-            [[ $type == disk ]] || continue
-            probe "SMART $disk (nonzero is a bitmask)" smartctl -n standby -H -A -l error "$disk"
-        done < <(timeout -k 2 8 lsblk -dnpo NAME,TYPE)
-    else
-        echo 'SKIP: smartctl unavailable. Drive health unknown.'
-    fi
-    if mountopts=$(findmnt -n -o OPTIONS /) && [[ ,$mountopts, == *,ro,* ]]; then echo 'WARN: root filesystem is read-only'; fi
-    if ! timeout -k 2 8 df -lP -x tmpfs -x devtmpfs | awk 'NR>1 && $5+0 >= 90 {print "WARN: high disk usage", $5, $6}'; then
-        echo 'UNKNOWN: disk usage check incomplete.'
-    fi
-    probe 'Local space' df -lhT -x tmpfs -x devtmpfs
-    probe 'Local inodes' df -li -x tmpfs -x devtmpfs
-    probe 'Network counters' ip -s link
-    probe 'Failed units' systemctl --no-pager --failed
-    probe 'IVRS service states' systemctl --no-pager show -p Id -p ActiveState -p SubState apache2 mysql redis-server docker asterisk ssh.service ssh.socket
-    ps -C dpkg,apt,apt-get,unattended-upgr -o pid,stat,etime,comm,wchan:30 || echo 'No package processes detected or ps unavailable.'
-    probe 'Package audit' dpkg --audit
-    printf '\n--- Previous boot kernel events ---\n'
-    if previous=$(timeout -k 2 10 journalctl -k -b -1 --no-pager -n 5000); then
-        grep -Ei "$pattern" <<< "$previous" | tail -60 || echo 'No matches in last 5000 entries.'
-    else
-        echo 'Previous boot unavailable or timed out.'
-    fi
-    echo 'Diagnostics finished. Review WARN, CHECK and SKIP entries. Missing checks do not establish health.'
-}
-if [[ $# == 1 && $1 == --check ]]; then
-    check_server
-    exit 0
+if [[ ${1:-} == --check ]]; then
+    echo 'Diagnostics moved to check.sh. Run sudo bash check.sh separately.' >&2
+    exit 64
 fi
 [[ $EUID -eq 0 ]] || die 'Run using sudo bash install.sh.'
 # Direct Discord delivery. Keep the webhook out of Git, logs and curl arguments.
@@ -134,7 +48,7 @@ configure_admin=0
 case "$#:${1:-}" in
     0:) ;;
     1:--configure-mysql-admin) configure_admin=1 ;;
-    *) die 'Usage: sudo bash install.sh [--check | --set-webhook | --configure-mysql-admin]' ;;
+    *) die 'Usage: sudo bash install.sh [--set-webhook | --configure-mysql-admin]' ;;
 esac
 source /etc/os-release
 # /etc/os-release defines VERSION; keep the PBX release independent.
